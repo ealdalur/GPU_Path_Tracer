@@ -1,0 +1,21 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "gpu-path-tracer",
+  "version-string": "1.0.0",
+  "description": "OptiX progressive path tracer with OpenGL navigation for NVIDIA Blackwell",
+  "builtin-baseline": "7b4a20365d03a5343144850c7454ef9e22992474",
+  "dependencies": [
+    "sdl3",
+    "glad",
+    "glm",
+    {
+      "name": "imgui",
+      "features": [
+        "sdl3-binding",
+        "opengl3-binding"
+      ]
+    },
+    "implot",
+    "openimageio"
+  ]
+}

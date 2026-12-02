@@ -1,0 +1,655 @@
+// ============================================================================
+//  GPU Path Tracer - application entry point
+//
+//   Mode 1  OpenGL 4.6 rasterizer (default)        - fly-through navigation
+//   Mode 2  Progressive OptiX path tracer   [T]    - frozen camera, batched spp,
+//                                                    periodic AI denoising,
+//                                                    auto-abort on navigation
+//   Mode 3  Live OptiX path tracer          [L]    - 1-4 spp/frame + per-frame
+//                                                    denoise, accumulates when idle
+// ============================================================================
+
+// ---- Hybrid-graphics override: force the NVIDIA dGPU for the GL context -----
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement                  = 0x00000001;
+__declspec(dllexport) int           AmdPowerXpressRequestHighPerformance = 1;
+}
+
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+
+#include <glad/glad.h>  // before cuda_gl_interop.h
+#include <cuda_gl_interop.h>
+#include <cuda_runtime.h>
+
+#include "core/Camera.h"
+#include "core/CudaCheck.h"
+#include "core/RenderSettings.h"
+#include "render/GlRasterizer.h"
+#include "render/OptixRenderer.h"
+#include "scene/ImageLoader.h"
+#include "scene/UsdLoader.h"
+#include "ui/HudOverlay.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+using namespace gpt;
+
+namespace {
+
+// ---------------------------------------------------------------------------
+//  Command line
+// ---------------------------------------------------------------------------
+struct CliOptions {
+    std::string scenePath;
+    std::string envPath;
+    std::string screenshotPath;
+    int         width  = 1600;
+    int         height = 900;
+    RenderMode  mode   = RenderMode::Raster;
+    int         maxSpp = -1;
+    int         batchSpp = -1;
+    int         bounces = -1;
+    float       exposure = 1e9f;
+    bool        exitAfterScreenshot = false;
+    bool        noVsync = false;
+    bool        noGlassByName = false;
+    bool        hideHud = false;
+    float       envRotation = 0.0f;
+};
+
+void printUsage() {
+    std::printf(
+        "Usage: GPU_Path_Tracer.exe <scene.usdc|.usda|.usdz> [options]\n"
+        "  --env <file.exr>       override / provide the dome light HDR\n"
+        "  --env-rotation <deg>   extra yaw for the dome light\n"
+        "  --size <W>x<H>         initial window size (default 1600x900)\n"
+        "  --mode raster|pt|live  start mode (default raster)\n"
+        "  --spp <n>              max samples per pixel (default 1024)\n"
+        "  --batch <n>            batch spp (default 64)\n"
+        "  --bounces <n>          max bounce depth (default 8)\n"
+        "  --exposure <ev>        exposure in EV stops (default +3)\n"
+        "  --screenshot <file>    save a PNG when converged (pt/live) or after a few frames (raster)\n"
+        "  --exit                 quit after --screenshot\n"
+        "  --no-vsync             disable vsync\n"
+        "  --no-glass-by-name     don't treat materials named *glass* as thin glass\n"
+        "  --hide-hud             start with the HUD hidden\n");
+}
+
+bool parseCli(int argc, char** argv, CliOptions& o) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&](const char* what) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "missing value for %s\n", what);
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "-h" || a == "--help") { printUsage(); std::exit(0); }
+        else if (a == "--env") o.envPath = next("--env");
+        else if (a == "--env-rotation") o.envRotation = float(std::atof(next("--env-rotation")));
+        else if (a == "--size") {
+            const char* v = next("--size");
+            if (std::sscanf(v, "%dx%d", &o.width, &o.height) != 2) { std::fprintf(stderr, "bad --size\n"); return false; }
+        } else if (a == "--mode") {
+            const std::string m = next("--mode");
+            o.mode = m == "pt" || m == "progressive" ? RenderMode::Progressive : (m == "live" ? RenderMode::Live : RenderMode::Raster);
+        } else if (a == "--spp") o.maxSpp = std::atoi(next("--spp"));
+        else if (a == "--batch") o.batchSpp = std::atoi(next("--batch"));
+        else if (a == "--bounces") o.bounces = std::atoi(next("--bounces"));
+        else if (a == "--exposure") o.exposure = float(std::atof(next("--exposure")));
+        else if (a == "--screenshot") o.screenshotPath = next("--screenshot");
+        else if (a == "--exit") o.exitAfterScreenshot = true;
+        else if (a == "--no-vsync") o.noVsync = true;
+        else if (a == "--no-glass-by-name") o.noGlassByName = true;
+        else if (a == "--hide-hud") o.hideHud = true;
+        else if (!a.empty() && a[0] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return false; }
+        else o.scenePath = a;
+    }
+    return !o.scenePath.empty();
+}
+
+// ---------------------------------------------------------------------------
+//  GPU selection & interop verification
+// ---------------------------------------------------------------------------
+int selectBlackwellDevice(cudaDeviceProp& chosen) {
+    int count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    if (count == 0) throw std::runtime_error("No CUDA devices found.");
+    int best = -1, bestSm = -1, fallback = -1, fallbackSm = -1;
+    for (int d = 0; d < count; ++d) {
+        cudaDeviceProp p{};
+        CUDA_CHECK(cudaGetDeviceProperties(&p, d));
+        std::printf("  CUDA device %d: %s  (sm_%d%d, %d SMs, %.1f GB)\n", d, p.name, p.major, p.minor,
+                    p.multiProcessorCount, double(p.totalGlobalMem) / (1 << 30));
+        if (p.major >= 10 && p.multiProcessorCount > bestSm) { best = d; bestSm = p.multiProcessorCount; }
+        if (p.multiProcessorCount > fallbackSm) { fallback = d; fallbackSm = p.multiProcessorCount; }
+    }
+    if (best < 0) {
+        std::printf("WARNING: no Blackwell (compute capability >= 10.0) GPU found - using device %d.\n", fallback);
+        best = fallback;
+    }
+    CUDA_CHECK(cudaGetDeviceProperties(&chosen, best));
+    CUDA_CHECK(cudaSetDevice(best));
+    return best;
+}
+
+void verifyInteropDevice(int cudaDevice) {
+    const char* vendor   = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const char* version  = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    std::printf("OpenGL: %s | %s | %s\n", vendor ? vendor : "?", renderer ? renderer : "?", version ? version : "?");
+
+    unsigned int glDeviceCount = 0;
+    int          glDevices[8]  = {};
+    const cudaError_t e = cudaGLGetDevices(&glDeviceCount, glDevices, 8, cudaGLDeviceListAll);
+    if (e != cudaSuccess || glDeviceCount == 0) {
+        cudaGetLastError();
+        throw std::runtime_error(
+            std::string("The OpenGL context is not running on an NVIDIA GPU (cudaGLGetDevices: ") + cudaGetErrorString(e) +
+            ").\nOn Optimus laptops set 'High-performance NVIDIA processor' for GPU_Path_Tracer.exe in the "
+            "NVIDIA Control Panel / Windows Graphics Settings.");
+    }
+    bool same = false;
+    for (unsigned i = 0; i < glDeviceCount; ++i) same |= (glDevices[i] == cudaDevice);
+    if (!same)
+        throw std::runtime_error("OpenGL context and CUDA/OptiX device are different physical GPUs - zero-copy "
+                                 "CUDA-GL interop requires the same Blackwell GPU.");
+    std::printf("Interop OK: OpenGL context and CUDA device %d are the same physical GPU.\n", cudaDevice);
+}
+
+// ---------------------------------------------------------------------------
+std::string modeName(RenderMode m) {
+    switch (m) {
+        case RenderMode::Raster:      return "OpenGL Raster";
+        case RenderMode::Progressive: return "Progressive Path Trace";
+        case RenderMode::Live:        return "Live Path Trace";
+    }
+    return "?";
+}
+
+void initCamera(Camera& cam, const Scene& scene, RenderSettings& s) {
+    const float r = std::max(scene.radius(), 1e-3f);
+    s.moveSpeed = std::clamp(r * 0.12f, 0.05f, 500.0f);
+    s.livePosEpsilon = r * 1e-5f;
+    if (scene.camera.valid) {
+        cam.position  = scene.camera.position;
+        cam.lookAlong(scene.camera.forward);
+        cam.vfovDeg   = scene.camera.vfovDeg;
+        cam.nearPlane = std::max(scene.camera.nearPlane, r * 1e-5f);
+        cam.farPlane  = std::max(scene.camera.farPlane, r * 4.0f);
+    } else {
+        const glm::vec3 c = scene.center();
+        cam.position  = c + glm::vec3(0.0f, r * 0.25f, r * 1.4f);
+        cam.lookAlong(c - cam.position);
+        cam.nearPlane = r * 1e-4f;
+        cam.farPlane  = r * 20.0f;
+    }
+}
+
+}  // namespace
+
+// ===========================================================================
+int main(int argc, char** argv) {
+    SDL_SetMainReady();
+    CliOptions cli;
+    if (!parseCli(argc, argv, cli)) {
+        printUsage();
+        return 1;
+    }
+
+    try {
+        std::printf("GPU Path Tracer - OptiX %d.%d.%d\n", OPTIX_VERSION / 10000, (OPTIX_VERSION % 10000) / 100, OPTIX_VERSION % 100);
+
+        // ---- CUDA device ---------------------------------------------------------
+        cudaDeviceProp prop{};
+        const int cudaDevice = selectBlackwellDevice(prop);
+        std::printf("Using CUDA device %d: %s (sm_%d%d)\n", cudaDevice, prop.name, prop.major, prop.minor);
+
+        // ---- SDL3 window + OpenGL 4.6 core -------------------------------------------
+        if (!SDL_Init(SDL_INIT_VIDEO)) throw std::runtime_error(std::string("SDL_Init: ") + SDL_GetError());
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 6);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+        SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+
+        SDL_Window* window = SDL_CreateWindow("GPU Path Tracer", cli.width, cli.height,
+                                              SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        if (!window) throw std::runtime_error(std::string("SDL_CreateWindow: ") + SDL_GetError());
+        SDL_GLContext glctx = SDL_GL_CreateContext(window);
+        if (!glctx) throw std::runtime_error(std::string("SDL_GL_CreateContext (4.6 core): ") + SDL_GetError());
+        SDL_GL_MakeCurrent(window, glctx);
+        if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(SDL_GL_GetProcAddress)))
+            throw std::runtime_error("gladLoadGLLoader failed");
+        if (!GLAD_GL_VERSION_4_6) throw std::runtime_error("OpenGL 4.6 is required");
+        verifyInteropDevice(cudaDevice);
+
+        RenderSettings settings;
+        settings.vsync = !cli.noVsync;
+        SDL_GL_SetSwapInterval(settings.vsync ? 1 : 0);
+
+        // Show something while loading.
+        glClearColor(0.08f, 0.09f, 0.11f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        SDL_GL_SwapWindow(window);
+        SDL_SetWindowTitle(window, "GPU Path Tracer - loading scene...");
+
+        // ---- Scene -------------------------------------------------------------------------
+        Scene scene;
+        {
+            UsdLoadOptions lo;
+            lo.envOverride = cli.envPath;
+            lo.glassByName = !cli.noGlassByName;
+            std::string err;
+            if (!loadUsdScene(cli.scenePath, lo, scene, err)) throw std::runtime_error(err);
+        }
+
+        // ---- Renderers -----------------------------------------------------------------------
+        OptixRenderer optix;
+        optix.initialize();
+        optix.buildScene(scene);
+
+        GlRasterizer raster;
+        {
+            std::string err;
+            if (!raster.initialize(scene, prop.totalGlobalMem, err)) throw std::runtime_error(err);
+        }
+
+        HudOverlay hud;
+        if (!hud.initialize(window, glctx)) throw std::runtime_error("ImGui initialisation failed");
+        hud.visible = !cli.hideHud;
+
+        if (cli.maxSpp > 0) settings.maxSpp = std::clamp(cli.maxSpp, 1, 1 << 20);
+        if (cli.batchSpp > 0) settings.batchSpp = std::clamp(cli.batchSpp, 1, 256);
+        if (cli.bounces > 0) settings.maxBounces = std::clamp(cli.bounces, 1, 32);
+        if (cli.exposure < 1e8f) settings.exposureEV = cli.exposure;
+        settings.envRotationDeg = cli.envRotation;
+
+        optix.updateLighting(scene, settings);
+        raster.updateLighting(scene, settings);
+
+        Camera camera;
+        initCamera(camera, scene, settings);
+
+        int fbW = 0, fbH = 0;
+        SDL_GetWindowSizeInPixels(window, &fbW, &fbH);
+        optix.resize(fbW, fbH);
+        raster.resizeDisplay(fbW, fbH);
+
+        // ---- State machine ---------------------------------------------------------------------
+        RenderMode mode = RenderMode::Raster;
+        Camera     accumCamera = camera;   // camera the current accumulation belongs to
+        int        batchProgress = 0;      // samples traced in the current batch
+        double     msPerSpp = -1.0;        // adaptive launch sizing
+        uint32_t   lastDenoiseBucket = 0;
+        bool       needPresent = false;    // tone-map again (exposure / denoise toggle)
+        bool       converged = false;
+        bool       hasDisplayImage = false;
+        float      lastBatchMs = 0.0f;
+        double     mraysEma = 0.0;
+        float      presentedExposure = settings.exposureEV;
+        ToneMapper presentedTm = settings.toneMapper;
+        bool       presentedDenoised = settings.showDenoised;
+
+        bool   mouseCaptured = false, captureByRmb = false;
+        int    framesInMode = 0;
+        bool   screenshotRequested = false;
+        bool   autoScreenshotDone = false;
+        bool   running = true;
+
+        auto enterMode = [&](RenderMode m) {
+            if (m != RenderMode::Raster) {
+                optix.resetAccumulation();
+                accumCamera = camera;
+                batchProgress = 0;
+                lastDenoiseBucket = 0;
+                converged = false;
+                hasDisplayImage = false;
+            }
+            mode = m;
+            settings.mode = m;
+            framesInMode = 0;
+        };
+        auto setCapture = [&](bool on, bool byRmb) {
+            mouseCaptured = on;
+            captureByRmb  = on && byRmb;
+            SDL_SetWindowRelativeMouseMode(window, on);
+        };
+        enterMode(cli.mode);
+
+        auto presentToPbo = [&]() {
+            uchar4* dst = raster.mapPbo(optix.stream());
+            optix.present(dst, settings, settings.showDenoised);
+            raster.unmapPbo(optix.stream());
+            hasDisplayImage = true;
+            presentedExposure = settings.exposureEV;
+            presentedTm = settings.toneMapper;
+            presentedDenoised = settings.showDenoised;
+        };
+
+        const auto tStart = std::chrono::steady_clock::now();
+        auto       tPrev  = tStart;
+        double     vramTimer = 0.0;
+        size_t     vramFree = 0, vramTotal = 0;
+        CUDA_CHECK(cudaMemGetInfo(&vramFree, &vramTotal));
+        double     convergeStart = 0.0;
+        uint64_t   raysThisConvergence = 0;
+        double     gpuMsThisConvergence = 0.0;
+
+        while (running) {
+            const auto   tNow = std::chrono::steady_clock::now();
+            const double dt   = std::min(std::chrono::duration<double>(tNow - tPrev).count(), 0.25);
+            const double tSec = std::chrono::duration<double>(tNow - tStart).count();
+            tPrev = tNow;
+
+            // ---- Events -------------------------------------------------------------------
+            bool  mouseMoved = false, resized = false;
+            SDL_Event e;
+            while (SDL_PollEvent(&e)) {
+                hud.processEvent(e);
+                switch (e.type) {
+                    case SDL_EVENT_QUIT:
+                    case SDL_EVENT_WINDOW_CLOSE_REQUESTED: running = false; break;
+                    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: resized = true; break;
+                    case SDL_EVENT_KEY_DOWN: {
+                        if (e.key.repeat) break;
+                        if (hud.wantsKeyboard() && !mouseCaptured) break;
+                        const SDL_Keycode k = e.key.key;
+                        if (k == SDLK_T) enterMode(RenderMode::Progressive);
+                        else if (k == SDLK_L) enterMode(mode == RenderMode::Live ? RenderMode::Raster : RenderMode::Live);
+                        else if (k == SDLK_R) enterMode(RenderMode::Raster);
+                        else if (k == SDLK_F1 || k == SDLK_H) hud.visible = !hud.visible;
+                        else if (k == SDLK_TAB) setCapture(!mouseCaptured, false);
+                        else if (e.key.scancode == SDL_SCANCODE_GRAVE && (e.key.mod & SDL_KMOD_SHIFT)) setCapture(!mouseCaptured, false);
+                        else if (k == SDLK_F12) screenshotRequested = true;
+                        else if (k == SDLK_ESCAPE) {
+                            if (mouseCaptured) setCapture(false, false);
+                            else if (mode != RenderMode::Raster) enterMode(RenderMode::Raster);
+                        }
+                        break;
+                    }
+                    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                        if (e.button.button == SDL_BUTTON_RIGHT && !hud.wantsMouse() && !mouseCaptured) setCapture(true, true);
+                        break;
+                    case SDL_EVENT_MOUSE_BUTTON_UP:
+                        if (e.button.button == SDL_BUTTON_RIGHT && captureByRmb) setCapture(false, false);
+                        break;
+                    case SDL_EVENT_MOUSE_MOTION:
+                        if (mouseCaptured && (e.motion.xrel != 0.0f || e.motion.yrel != 0.0f)) {
+                            camera.yaw   += e.motion.xrel * settings.mouseSensitivity;
+                            camera.pitch -= e.motion.yrel * settings.mouseSensitivity;
+                            camera.clampPitch();
+                            mouseMoved = true;
+                        }
+                        break;
+                    case SDL_EVENT_MOUSE_WHEEL:
+                        if (!hud.wantsMouse() || mouseCaptured)
+                            settings.speedMultiplier = std::clamp(settings.speedMultiplier * std::pow(1.2f, e.wheel.y), 0.01f, 100.0f);
+                        break;
+                    default: break;
+                }
+            }
+            if (!running) break;
+
+            // ---- Fly navigation (Blender style) ---------------------------------------------
+            bool moved = false;
+            if (!hud.wantsKeyboard() || mouseCaptured) {
+                const bool* ks = SDL_GetKeyboardState(nullptr);
+                glm::vec3 dir(0.0f);
+                const glm::vec3 fwd = camera.forward(), right = camera.right();
+                if (ks[SDL_SCANCODE_W]) dir += fwd;
+                if (ks[SDL_SCANCODE_S]) dir -= fwd;
+                if (ks[SDL_SCANCODE_D]) dir += right;
+                if (ks[SDL_SCANCODE_A]) dir -= right;
+                if (ks[SDL_SCANCODE_E]) dir += glm::vec3(0, 1, 0);
+                if (ks[SDL_SCANCODE_Q]) dir -= glm::vec3(0, 1, 0);
+                if (glm::dot(dir, dir) > 0.0f) {
+                    const bool  boost = ks[SDL_SCANCODE_LSHIFT] || ks[SDL_SCANCODE_RSHIFT];
+                    const float speed = settings.moveSpeed * settings.speedMultiplier * (boost ? 4.0f : 1.0f);
+                    camera.position += glm::normalize(dir) * speed * float(dt);
+                    moved = true;
+                }
+            }
+            // Mode 2 auto-interrupt: any navigation drops back to the rasterizer immediately.
+            if (mode == RenderMode::Progressive && (moved || mouseMoved)) enterMode(RenderMode::Raster);
+
+            if (resized) {
+                SDL_GetWindowSizeInPixels(window, &fbW, &fbH);
+                if (fbW > 0 && fbH > 0) {
+                    optix.resize(fbW, fbH);
+                    raster.resizeDisplay(fbW, fbH);
+                    if (mode != RenderMode::Raster) enterMode(mode);
+                }
+            }
+
+            vramTimer -= dt;
+            if (vramTimer <= 0.0) {
+                cudaMemGetInfo(&vramFree, &vramTotal);
+                vramTimer = 0.5;
+            }
+
+            // ---- Render ------------------------------------------------------------------------
+            uint64_t raysThisFrame = 0;
+            float    gpuMsThisFrame = 0.0f;
+            const bool minimized = fbW <= 0 || fbH <= 0;
+
+            auto traceChunk = [&](int wanted) {
+                int k = wanted;
+                if (msPerSpp > 0.0) k = std::clamp(int(settings.launchBudgetMs / msPerSpp), 1, wanted);
+                else k = 1;  // first launch measures the cost of one sample
+                const float ms = optix.trace(camera, settings, k);
+                const double per = ms / double(k);
+                msPerSpp = msPerSpp < 0.0 ? per : 0.7 * msPerSpp + 0.3 * per;
+                raysThisFrame += optix.lastLaunchRays();
+                gpuMsThisFrame += ms;
+                raysThisConvergence += optix.lastLaunchRays();
+                gpuMsThisConvergence += ms;
+                return k;
+            };
+            auto denoiseBucket = [&]() { return optix.sampleCount() / uint32_t(std::max(settings.denoiseInterval, 1)); };
+
+            if (!minimized) {
+                if (mode == RenderMode::Raster) {
+                    raster.renderScene(scene, camera, settings, fbW, fbH);
+                } else {
+                    if (mode == RenderMode::Live) {
+                        if (cameraPositionDelta(camera, accumCamera) > settings.livePosEpsilon ||
+                            cameraAngleDeltaDeg(camera, accumCamera) > settings.liveRotEpsilon) {
+                            optix.resetAccumulation();
+                            accumCamera = camera;
+                            converged = false;
+                            lastDenoiseBucket = 0;
+                        }
+                        if (optix.sampleCount() < uint32_t(settings.maxSpp)) {
+                            if (optix.sampleCount() == 0) {
+                                convergeStart = tSec;
+                                raysThisConvergence = 0;
+                                gpuMsThisConvergence = 0.0;
+                            }
+                            const int want = std::min(settings.liveSpp, settings.maxSpp - int(optix.sampleCount()));
+                            traceChunk(want);
+                            lastBatchMs = gpuMsThisFrame;
+                            optix.resolve(accumCamera);
+                            if (settings.denoiserEnabled) optix.denoise();
+                            needPresent = true;
+                            converged = optix.sampleCount() >= uint32_t(settings.maxSpp);
+                        }
+                    } else {  // Progressive
+                        if (optix.sampleCount() < uint32_t(settings.maxSpp)) {
+                            if (optix.sampleCount() == 0) {
+                                convergeStart = tSec;
+                                raysThisConvergence = 0;
+                                gpuMsThisConvergence = 0.0;
+                            }
+                            const int remainingTotal = settings.maxSpp - int(optix.sampleCount());
+                            const int remainingBatch = std::min(std::max(settings.batchSpp - batchProgress, 1), remainingTotal);
+                            batchProgress += traceChunk(remainingBatch);
+                            lastBatchMs += gpuMsThisFrame;
+                            const bool done = optix.sampleCount() >= uint32_t(settings.maxSpp);
+                            if (batchProgress >= settings.batchSpp || done || !hasDisplayImage) {
+                                optix.resolve(accumCamera);
+                                const uint32_t bucket = denoiseBucket();
+                                if (settings.denoiserEnabled && (bucket > lastDenoiseBucket || done)) {
+                                    optix.denoise();
+                                    lastDenoiseBucket = bucket;
+                                }
+                                needPresent = true;
+                                if (batchProgress >= settings.batchSpp || done) {
+                                    batchProgress = 0;
+                                    lastBatchMs = 0.0f;
+                                }
+                            }
+                            if (done && !converged) {
+                                converged = true;
+                                const double sec = tSec - convergeStart;
+                                std::printf("Converged: %u spp in %.2f s  (GPU %.1f ms, %.0f Mrays/s avg)\n",
+                                            optix.sampleCount(), sec, gpuMsThisConvergence,
+                                            gpuMsThisConvergence > 0 ? double(raysThisConvergence) / (gpuMsThisConvergence * 1e3) : 0.0);
+                            }
+                        }
+                    }
+                    if (settings.exposureEV != presentedExposure || settings.toneMapper != presentedTm ||
+                        settings.showDenoised != presentedDenoised)
+                        needPresent = true;
+                    if (needPresent && optix.sampleCount() > 0) {
+                        presentToPbo();
+                        needPresent = false;
+                    }
+                    if (hasDisplayImage) raster.blitDisplay(fbW, fbH);
+                    else raster.renderScene(scene, camera, settings, fbW, fbH);
+                }
+
+                // Screenshots are taken before the HUD is drawn.
+                const bool autoShot = !cli.screenshotPath.empty() && !autoScreenshotDone &&
+                                      ((mode == RenderMode::Raster && framesInMode >= 5) ||
+                                       (mode != RenderMode::Raster && converged));
+                if (screenshotRequested || autoShot) {
+                    std::vector<uint8_t> px;
+                    raster.readBackbuffer(fbW, fbH, px);
+                    std::string path = cli.screenshotPath;
+                    if (screenshotRequested || path.empty()) {
+                        char name[64];
+                        std::snprintf(name, sizeof(name), "screenshot_%lld.png", (long long)std::time(nullptr));
+                        path = name;
+                    }
+                    std::string err;
+                    if (writeImageRGBA8(path, px.data(), fbW, fbH, true, err)) std::printf("Saved %s\n", path.c_str());
+                    else std::fprintf(stderr, "Screenshot failed: %s\n", err.c_str());
+                    if (autoShot) {
+                        autoScreenshotDone = true;
+                        if (cli.exitAfterScreenshot) running = false;
+                    }
+                    screenshotRequested = false;
+                }
+            }
+
+            // ---- Telemetry ---------------------------------------------------------------------
+            const double frameMs = dt * 1000.0;
+            if (gpuMsThisFrame > 0.0f) {
+                const double mr = double(raysThisFrame) / (double(gpuMsThisFrame) * 1e3);
+                mraysEma = mraysEma <= 0.0 ? mr : 0.8 * mraysEma + 0.2 * mr;
+            } else if (mode == RenderMode::Raster) {
+                mraysEma = 0.0;
+            }
+            hud.pushSample(tSec, gpuMsThisFrame > 0.0f ? double(raysThisFrame) / (double(gpuMsThisFrame) * 1e3) : 0.0,
+                           mode == RenderMode::Raster ? frameMs : std::max<double>(gpuMsThisFrame, frameMs));
+
+            // ---- HUD ------------------------------------------------------------------------------
+            if (!minimized) {
+                hud.beginFrame();
+                HudStats st;
+                st.mode          = mode;
+                st.spp           = optix.sampleCount();
+                st.converged     = converged;
+                st.denoisedShown = settings.showDenoised && optix.hasDenoised();
+                st.denoisedSpp   = optix.denoisedSpp();
+                st.denoiseMs     = optix.lastDenoiseMs();
+                st.frameMs       = float(frameMs);
+                st.batchMs       = mode == RenderMode::Live ? lastBatchMs : float(msPerSpp > 0 ? msPerSpp * settings.batchSpp : 0.0);
+                st.mraysPerSec   = mraysEma;
+                st.renderWidth   = fbW;
+                st.renderHeight  = fbH;
+                st.vramFree      = vramFree;
+                st.vramTotal     = vramTotal;
+                st.gpuName       = std::string(prop.name) + "  (sm_" + std::to_string(prop.major) + std::to_string(prop.minor) + ")";
+                st.denoiserModel = std::string("OptiX ") + optix.denoiser().modelName();
+                st.denoiserTiled = optix.denoiser().tiled();
+                st.denoiserTile  = optix.denoiser().tileSize();
+                const auto& ms   = optix.memoryStats();
+                st.blasBytes     = ms.blasBytes;
+                st.tlasBytes     = ms.tlasBytes;
+                st.textureBytes  = scene.stats.textureBytes + (scene.env.image ? scene.env.image->gpuBytes : 0);
+                st.frameBytes    = ms.frameBytes;
+                st.denoiserBytes = ms.denoiserBytes;
+                st.uniqueMeshes  = scene.meshes.size();
+                st.instances     = scene.instances.size();
+                st.uniqueTris    = scene.stats.uniqueTriangles;
+                st.instancedTris = scene.stats.instancedTriangles;
+                st.emissiveTris  = scene.stats.emissiveTriangles;
+                st.rasterDrawCalls = raster.lastDrawCalls();
+                st.mouseCaptured = mouseCaptured;
+
+                const HudActions act = hud.draw(settings, st);
+                if (act.modeChanged) enterMode(act.newMode);
+                if (act.lightingChanged) {
+                    optix.updateLighting(scene, settings);
+                    raster.updateLighting(scene, settings);
+                }
+                if (act.resetAccum && mode != RenderMode::Raster) enterMode(mode);
+                if (act.denoiseNow && optix.sampleCount() > 0) {
+                    optix.resolve(accumCamera);
+                    optix.denoise();
+                    settings.showDenoised = true;
+                    needPresent = true;
+                }
+                if (act.screenshot) screenshotRequested = true;
+                if (act.vsyncChanged) SDL_GL_SetSwapInterval(settings.vsync ? 1 : 0);
+                // Re-converge when max spp is raised past the current count.
+                if (converged && optix.sampleCount() < uint32_t(settings.maxSpp)) converged = false;
+                hud.render();
+            }
+
+            SDL_GL_SwapWindow(window);
+            ++framesInMode;
+
+            static double titleTimer = 0.0;
+            titleTimer -= dt;
+            if (titleTimer <= 0.0) {
+                char title[256];
+                if (mode == RenderMode::Raster)
+                    std::snprintf(title, sizeof(title), "GPU Path Tracer - %s - %.0f fps", modeName(mode).c_str(), 1000.0 / std::max(frameMs, 0.01));
+                else
+                    std::snprintf(title, sizeof(title), "GPU Path Tracer - %s - %u/%d spp - %.0f Mrays/s", modeName(mode).c_str(),
+                                  optix.sampleCount(), settings.maxSpp, mraysEma);
+                SDL_SetWindowTitle(window, title);
+                titleTimer = 0.25;
+            }
+        }
+
+        CUDA_CHECK(cudaDeviceSynchronize());
+        hud.shutdown();
+        raster.destroy();
+        SDL_GL_DestroyContext(glctx);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "\nFATAL: %s\n", ex.what());
+        if (!cli.exitAfterScreenshot)  // no modal dialog in scripted / batch runs
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GPU Path Tracer", ex.what(), nullptr);
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,182 @@
+#pragma once
+// ============================================================================
+//  Renderer-agnostic scene representation produced by the USD loader and
+//  consumed by both the OpenGL rasterizer and the OptiX path tracer.
+//  Space: Y-up, right-handed, scene units (Z-up stages are converted).
+// ============================================================================
+#include <cuda_runtime.h>
+#include <glm/glm.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace gpt {
+
+// A material input bound to an image (UsdUVTexture), incl. UsdTransform2d.
+struct TextureSlot {
+    int       image   = -1;  // index into Scene::images
+    int       channel = -1;  // 0..3 = r,g,b,a ; -1 = rgb(a)
+    glm::vec4 scale{1.0f};
+    glm::vec4 bias{0.0f};
+    glm::vec3 uvRow0{1.0f, 0.0f, 0.0f};  // uv' = [row0; row1] * (u, v, 1)
+    glm::vec3 uvRow1{0.0f, 1.0f, 0.0f};
+    bool valid() const { return image >= 0; }
+};
+
+struct Material {
+    std::string name;
+    std::string path;
+    glm::vec3   baseColor{0.18f};
+    glm::vec3   emissive{0.0f};
+    float       metallic           = 0.0f;
+    float       roughness          = 0.5f;
+    float       ior                = 1.5f;
+    float       opacity            = 1.0f;
+    float       opacityThreshold   = 0.0f;
+    float       clearcoat          = 0.0f;
+    float       clearcoatRoughness = 0.01f;
+    bool        thinGlass          = false;
+    float       transmission       = 0.0f;
+    bool        alphaCutout        = false;
+
+    TextureSlot baseColorTex, emissiveTex, metallicTex, roughnessTex, opacityTex, normalTex, clearcoatTex;
+
+    bool isEmissive() const {
+        return emissiveTex.valid() || emissive.x > 0.0f || emissive.y > 0.0f || emissive.z > 0.0f;
+    }
+    bool needsAnyHit() const { return alphaCutout || thinGlass; }
+};
+
+struct SubMesh {
+    uint32_t firstIndex = 0;  // into Mesh::indices
+    uint32_t indexCount = 0;
+    uint32_t material   = 0;  // global material index
+};
+
+struct Mesh {
+    std::string            name;
+    std::vector<glm::vec3> positions;
+    std::vector<glm::vec3> normals;   // empty or == positions.size()
+    std::vector<glm::vec2> uvs;       // empty or == positions.size()
+    std::vector<uint32_t>  indices;   // triangle list, sorted by material
+    std::vector<uint32_t>  triMaterial;
+    std::vector<SubMesh>   subMeshes;
+    glm::vec3              bmin{0.0f}, bmax{0.0f};
+    uint64_t               contentHash = 0;
+
+    uint32_t triangleCount() const { return uint32_t(indices.size() / 3); }
+};
+
+struct Instance {
+    uint32_t    mesh = 0;
+    glm::mat4   transform{1.0f};  // object -> world
+    std::string path;
+};
+
+// Device-resident texture (cudaArray + texture object) plus a down-sampled
+// RGBA8 copy for the OpenGL navigation renderer.
+class GpuImage {
+public:
+    GpuImage() = default;
+    ~GpuImage();
+    GpuImage(const GpuImage&)            = delete;
+    GpuImage& operator=(const GpuImage&) = delete;
+
+    std::string         path;
+    int                 width          = 0;
+    int                 height         = 0;
+    int                 gpuChannels    = 0;   // 1, 2 or 4
+    int                 bitsPerChannel = 8;   // 8, 16 or 32 (float)
+    bool                srgb           = false;
+    cudaArray_t         array          = nullptr;
+    cudaTextureObject_t tex            = 0;
+    size_t              gpuBytes       = 0;
+
+    std::vector<uint8_t> preview;  // RGBA8, same encoding as the source (sRGB for colour)
+    int                  previewWidth  = 0;
+    int                  previewHeight = 0;
+};
+
+struct EnvironmentLight {
+    EnvironmentLight() = default;
+    ~EnvironmentLight();
+    EnvironmentLight(const EnvironmentLight&)            = delete;
+    EnvironmentLight& operator=(const EnvironmentLight&) = delete;
+    void releaseDevice();
+
+    bool                      valid = false;
+    bool                      procedural = false;
+    std::string               path;
+    std::unique_ptr<GpuImage> image;
+
+    // Importance sampling distribution (device memory).
+    float* dFunc        = nullptr;
+    float* dCondCdf     = nullptr;
+    float* dRowIntegral = nullptr;
+    float* dMargCdf     = nullptr;
+    float  margIntegral = 0.0f;
+
+    glm::mat3 localToWorld{1.0f};  // dome orientation (rotation only)
+    glm::vec3 color{1.0f};
+    float     intensity = 1.0f;
+    float     exposure  = 0.0f;
+    glm::vec3 tint() const { return color * intensity * std::exp2(exposure); }
+
+    // Summary statistics for the rasterizer (in dome-local space; transform with localToWorld).
+    glm::vec3 sunDirLocal{0.0f, 1.0f, 0.0f};  // brightest texel direction
+    glm::vec3 sunRadiance{0.0f};             // average radiance of the solar disc region
+    float     sunSolidAngle = 0.0f;
+    glm::vec3 avgUpper{0.5f};                // mean radiance of the upper (+Y local) hemisphere, sun excluded
+    glm::vec3 avgLower{0.2f};
+};
+
+struct DistantLight {
+    glm::vec3 direction{0.0f, 1.0f, 0.0f};  // unit, towards the light
+    glm::vec3 color{1.0f};
+    float     intensity = 1.0f;
+    float     exposure  = 0.0f;
+    float     angleDeg  = 0.53f;
+    glm::vec3 irradiance() const { return color * intensity * std::exp2(exposure); }
+};
+
+struct SceneCamera {
+    bool      valid = false;
+    glm::vec3 position{0.0f};
+    glm::vec3 forward{0.0f, 0.0f, -1.0f};
+    float     vfovDeg   = 50.0f;
+    float     nearPlane = 0.05f;
+    float     farPlane  = 10000.0f;
+};
+
+struct SceneStats {
+    size_t uniqueTriangles    = 0;
+    size_t instancedTriangles = 0;
+    size_t emissiveTriangles  = 0;
+    size_t textureBytes       = 0;
+    size_t meshPrimsInUsd     = 0;
+    double loadSeconds        = 0.0;
+};
+
+struct Scene {
+    std::string                            sourcePath;
+    std::vector<Mesh>                      meshes;
+    std::vector<Instance>                  instances;
+    std::vector<Material>                  materials;
+    std::vector<std::unique_ptr<GpuImage>> images;
+    EnvironmentLight                       env;
+    std::vector<DistantLight>              distantLights;
+    SceneCamera                            camera;
+    glm::vec3                              bmin{0.0f}, bmax{0.0f};
+    double                                 metersPerUnit   = 1.0;
+    bool                                   convertedFromZUp = false;
+    SceneStats                             stats;
+
+    void computeBounds();
+    float radius() const { return 0.5f * glm::length(bmax - bmin); }
+    glm::vec3 center() const { return 0.5f * (bmin + bmax); }
+};
+
+}  // namespace gpt

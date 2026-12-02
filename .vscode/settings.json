@@ -1,0 +1,15 @@
+{
+  "cmake.useCMakePresets": "always",
+  "cmake.configureOnOpen": true,
+  "cmake.debugConfig": {
+    "args": [
+      "${workspaceFolder}/assets/test_house/house.usdc"
+    ],
+    "cwd": "${workspaceFolder}",
+    "console": "integratedTerminal"
+  },
+  "files.associations": {
+    "*.cu": "cuda-cpp",
+    "*.h": "cpp"
+  }
+}

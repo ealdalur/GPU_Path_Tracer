@@ -1,0 +1,930 @@
+#include "scene/UsdLoader.h"
+
+#include "core/CudaCheck.h"
+#include "scene/EnvironmentCdf.h"
+#include "scene/ImageLoader.h"
+
+// TinyUSDZ
+#include "composition.hh"
+#include "io-util.hh"
+#include "tinyusdz.hh"
+#include "tydra/render-data.hh"
+#include "tydra/scene-access.hh"
+#include "usdGeom.hh"
+#include "usdLux.hh"
+#include "value-types.hh"
+
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <numeric>
+#include <unordered_map>
+
+namespace fs = std::filesystem;
+namespace tu = tinyusdz;
+namespace ty = tinyusdz::tydra;
+
+namespace gpt {
+namespace {
+
+constexpr double kTime = tu::value::TimeCode::Default();
+
+// USD matrices are row-major with row vectors (v' = v * M, translation in row 3).
+// glm is column-major with column vectors; the element layout is identical.
+glm::mat4 toGlm(const tu::value::matrix4d& m) {
+    glm::dmat4 g(1.0);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) g[i][j] = m.m[i][j];
+    return glm::mat4(g);
+}
+
+fs::path fromUtf8(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+std::string toUtf8(const fs::path& p) {
+    const std::u8string s = p.u8string();
+    return std::string(s.begin(), s.end());
+}
+
+std::string toLower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    return s;
+}
+
+bool startsWithPath(const std::string& path, const std::string& prefix) {
+    if (prefix.empty() || path.size() < prefix.size()) return false;
+    if (path.compare(0, prefix.size(), prefix) != 0) return false;
+    return path.size() == prefix.size() || path[prefix.size()] == '/';
+}
+
+uint64_t fnv1a(uint64_t h, const void* data, size_t bytes) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < bytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+//  Stage loading with composition
+// ---------------------------------------------------------------------------
+bool loadComposedStage(const std::string& path, tu::Stage& stage, tu::Layer& composedOut, std::string& warn,
+                       std::string& err) {
+    if (tu::IsUSDZ(path)) return tu::LoadUSDFromFile(path, &stage, &warn, &err);
+
+    tu::Layer root;
+    if (!tu::LoadLayerFromFile(path, &root, &warn, &err)) {
+        err.clear();
+        return tu::LoadUSDFromFile(path, &stage, &warn, &err);
+    }
+
+    const std::string baseDir = tu::io::GetBaseDir(path);
+    tu::AssetResolutionResolver resolver;
+    resolver.set_current_working_path(baseDir);
+    resolver.set_search_paths({baseDir});
+
+    // Without composition arcs, load the stage directly: TinyUSDZ's composition
+    // path drops prim types it cannot reconstruct (e.g. PointInstancer subtrees).
+    const bool needsComposition = !tu::ExtractSublayerAssetPaths(root).empty() || root.check_unresolved_references() ||
+                                  root.check_unresolved_payload() || root.check_unresolved_inherits() ||
+                                  root.check_unresolved_variant();
+    if (!needsComposition) {
+        composedOut = root;
+        return tu::LoadUSDFromFile(path, &stage, &warn, &err);
+    }
+
+    tu::Layer src = root;
+    std::string cerr;
+    if (!tu::ExtractSublayerAssetPaths(src).empty()) {
+        tu::Layer composed;
+        if (tu::CompositeSublayers(resolver, src, &composed, &warn, &cerr)) src = std::move(composed);
+        else warn += "subLayers composition failed: " + cerr + "\n";
+    }
+    for (int iter = 0; iter < 16; ++iter) {
+        bool changed = false;
+        if (src.check_unresolved_references()) {
+            tu::Layer composed;
+            cerr.clear();
+            if (tu::CompositeReferences(resolver, src, &composed, &warn, &cerr)) { src = std::move(composed); changed = true; }
+            else warn += "references composition failed: " + cerr + "\n";
+        }
+        if (src.check_unresolved_payload()) {
+            tu::Layer composed;
+            cerr.clear();
+            if (tu::CompositePayload(resolver, src, &composed, &warn, &cerr)) { src = std::move(composed); changed = true; }
+            else warn += "payload composition failed: " + cerr + "\n";
+        }
+        if (src.check_unresolved_inherits()) {
+            tu::Layer composed;
+            cerr.clear();
+            if (tu::CompositeInherits(src, &composed, &warn, &cerr)) { src = std::move(composed); changed = true; }
+            else warn += "inherits composition failed: " + cerr + "\n";
+        }
+        if (src.check_unresolved_variant()) {
+            tu::Layer composed;
+            cerr.clear();
+            if (tu::CompositeVariant(src, &composed, &warn, &cerr)) { src = std::move(composed); changed = true; }
+            else warn += "variant composition failed: " + cerr + "\n";
+        }
+        if (!changed) break;
+    }
+
+    if (!tu::LayerToStage(src, &stage, &warn, &err)) {
+        err.clear();
+        return tu::LoadUSDFromFile(path, &stage, &warn, &err);
+    }
+    stage.metas() = root.metas();  // upAxis, metersPerUnit, ... live on the root layer
+    composedOut = std::move(src);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Vertex attribute access
+// ---------------------------------------------------------------------------
+size_t attrElementIndex(const ty::VertexAttribute& a, size_t corner, uint32_t vtx, size_t face) {
+    size_t i;
+    switch (a.variability) {
+        case ty::VertexVariability::Constant:    i = 0; break;
+        case ty::VertexVariability::Uniform:     i = face; break;
+        case ty::VertexVariability::FaceVarying: i = corner; break;
+        default:                                 i = vtx; break;
+    }
+    if (!a.indices.empty()) i = a.indices[std::min(i, a.indices.size() - 1)];
+    return i;
+}
+
+template <int N>
+bool readAttr(const ty::VertexAttribute& a, size_t i, float* out) {
+    const size_t stride = a.stride ? a.stride : sizeof(float) * N * std::max<uint32_t>(1u, a.elementSize);
+    if (i * stride + sizeof(float) * N > a.data.size()) return false;
+    std::memcpy(out, a.data.data() + i * stride, sizeof(float) * N);
+    return true;
+}
+
+bool isSharedVariability(const ty::VertexAttribute& a) {
+    return a.data.empty() || ((a.variability == ty::VertexVariability::Vertex ||
+                               a.variability == ty::VertexVariability::Varying) && a.indices.empty());
+}
+
+bool extractMesh(const ty::RenderMesh& rm, const std::vector<uint32_t>& materialRemap, uint32_t defaultMaterial,
+                 Mesh& out, std::string& warn) {
+    out.name = rm.abs_path;
+    const auto& fvi    = rm.faceVertexIndices();
+    const auto& counts = rm.faceVertexCounts();
+    if (fvi.empty() || rm.points.empty()) return false;
+    for (uint32_t c : counts) {
+        if (c != 3) {
+            warn += "mesh " + rm.abs_path + " is not triangulated; skipped\n";
+            return false;
+        }
+    }
+    const size_t numTris = fvi.size() / 3;
+    for (uint32_t v : fvi) {
+        if (v >= rm.points.size()) {
+            warn += "mesh " + rm.abs_path + " has out-of-range indices; skipped\n";
+            return false;
+        }
+    }
+
+    const ty::VertexAttribute* nAttr = (!rm.normals.data.empty() && rm.normals.format == ty::VertexAttributeFormat::Vec3) ? &rm.normals : nullptr;
+    const ty::VertexAttribute* uvAttr = nullptr;
+    if (auto it = rm.texcoords.find(0); it != rm.texcoords.end() && !it->second.data.empty() &&
+                                        it->second.format == ty::VertexAttributeFormat::Vec2)
+        uvAttr = &it->second;
+
+    const bool shared = (!nAttr || isSharedVariability(*nAttr)) && (!uvAttr || isSharedVariability(*uvAttr));
+    const bool flip   = !rm.is_rightHanded;
+
+    auto fetchVertex = [&](size_t corner, uint32_t vtx, size_t face, glm::vec3& p, glm::vec3& n, glm::vec2& uv) {
+        const auto& pt = rm.points[vtx];
+        p = glm::vec3(pt[0], pt[1], pt[2]);
+        if (nAttr) {
+            float t[3] = {0, 0, 1};
+            readAttr<3>(*nAttr, attrElementIndex(*nAttr, corner, vtx, face), t);
+            n = glm::vec3(t[0], t[1], t[2]);
+        }
+        if (uvAttr) {
+            float t[2] = {0, 0};
+            readAttr<2>(*uvAttr, attrElementIndex(*uvAttr, corner, vtx, face), t);
+            uv = glm::vec2(t[0], t[1]);
+        }
+    };
+
+    std::vector<uint32_t> indices;
+    if (shared) {
+        const size_t nv = rm.points.size();
+        out.positions.resize(nv);
+        if (nAttr) out.normals.resize(nv);
+        if (uvAttr) out.uvs.resize(nv);
+        for (size_t v = 0; v < nv; ++v) {
+            glm::vec3 n(0, 0, 1);
+            glm::vec2 uv(0);
+            fetchVertex(v, uint32_t(v), 0, out.positions[v], n, uv);
+            if (nAttr) out.normals[v] = n;
+            if (uvAttr) out.uvs[v] = uv;
+        }
+        indices.assign(fvi.begin(), fvi.end());
+    } else {
+        const size_t nc = fvi.size();
+        out.positions.resize(nc);
+        if (nAttr) out.normals.resize(nc);
+        if (uvAttr) out.uvs.resize(nc);
+        indices.resize(nc);
+        for (size_t c = 0; c < nc; ++c) {
+            glm::vec3 n(0, 0, 1);
+            glm::vec2 uv(0);
+            fetchVertex(c, fvi[c], c / 3, out.positions[c], n, uv);
+            if (nAttr) out.normals[c] = n;
+            if (uvAttr) out.uvs[c] = uv;
+            indices[c] = uint32_t(c);
+        }
+    }
+    for (auto& n : out.normals) {
+        const float l = glm::length(n);
+        n = l > 0.0f && std::isfinite(l) ? n / l : glm::vec3(0, 0, 1);
+    }
+    if (flip)
+        for (size_t t = 0; t < numTris; ++t) std::swap(indices[t * 3 + 1], indices[t * 3 + 2]);
+
+    // Per-triangle materials (whole-mesh binding + GeomSubset overrides).
+    auto remap = [&](int id) -> uint32_t {
+        return (id >= 0 && size_t(id) < materialRemap.size()) ? materialRemap[size_t(id)] : defaultMaterial;
+    };
+    std::vector<uint32_t> triMat(numTris, remap(rm.material_id));
+    for (const auto& kv : rm.material_subsetMap) {
+        const ty::MaterialSubset& sub = kv.second;
+        if (sub.material_id < 0) continue;
+        const uint32_t m = remap(sub.material_id);
+        for (int f : sub.indices())
+            if (f >= 0 && size_t(f) < numTris) triMat[size_t(f)] = m;
+    }
+
+    // Sort triangles by material so the rasterizer can draw contiguous ranges.
+    std::vector<uint32_t> order(numTris);
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return triMat[a] < triMat[b]; });
+    out.indices.resize(numTris * 3);
+    out.triMaterial.resize(numTris);
+    for (size_t i = 0; i < numTris; ++i) {
+        const uint32_t t = order[i];
+        out.indices[i * 3 + 0] = indices[t * 3 + 0];
+        out.indices[i * 3 + 1] = indices[t * 3 + 1];
+        out.indices[i * 3 + 2] = indices[t * 3 + 2];
+        out.triMaterial[i]     = triMat[t];
+    }
+    for (size_t i = 0; i < numTris; ++i) {
+        if (out.subMeshes.empty() || out.subMeshes.back().material != out.triMaterial[i])
+            out.subMeshes.push_back({uint32_t(i * 3), 0u, out.triMaterial[i]});
+        out.subMeshes.back().indexCount += 3;
+    }
+
+    out.bmin = out.bmax = out.positions[0];
+    for (const auto& p : out.positions) {
+        out.bmin = glm::min(out.bmin, p);
+        out.bmax = glm::max(out.bmax, p);
+    }
+
+    uint64_t h = 1469598103934665603ULL;
+    h = fnv1a(h, out.positions.data(), out.positions.size() * sizeof(glm::vec3));
+    h = fnv1a(h, out.indices.data(), out.indices.size() * sizeof(uint32_t));
+    h = fnv1a(h, out.normals.data(), out.normals.size() * sizeof(glm::vec3));
+    h = fnv1a(h, out.uvs.data(), out.uvs.size() * sizeof(glm::vec2));
+    h = fnv1a(h, out.triMaterial.data(), out.triMaterial.size() * sizeof(uint32_t));
+    out.contentHash = h;
+    return true;
+}
+
+bool sameMeshContent(const Mesh& a, const Mesh& b) {
+    return a.contentHash == b.contentHash && a.positions == b.positions && a.indices == b.indices &&
+           a.normals == b.normals && a.uvs == b.uvs && a.triMaterial == b.triMaterial;
+}
+
+// ---------------------------------------------------------------------------
+//  Lights / instancers gathered from the stage's Xform hierarchy
+// ---------------------------------------------------------------------------
+struct DomeInfo {
+    bool        found = false;
+    std::string file;
+    float       intensity = 1.0f, exposure = 0.0f;
+    glm::vec3   color{1.0f};
+    glm::mat4   world{1.0f};
+};
+
+struct PointInstancerInfo {
+    std::string              path;
+    glm::mat4                world{1.0f};
+    std::vector<std::string> prototypes;
+    std::vector<int32_t>     protoIndices;
+    std::vector<glm::vec3>   positions;
+    std::vector<glm::quat>   orientations;
+    std::vector<glm::vec3>   scales;
+};
+
+struct CameraInfo {
+    bool      found = false;
+    glm::mat4 world{1.0f};
+    float     focalLength = 50.0f, verticalAperture = 15.2908f, znear = 0.1f, zfar = 10000.0f;
+};
+
+struct StageInfo {
+    CameraInfo                        camera;
+    std::unordered_map<std::string, glm::mat4> worldByPath;
+    DomeInfo                          dome;
+    std::vector<DistantLight>         distant;   // in stage space (before up-axis conversion)
+    std::vector<PointInstancerInfo>   instancers;
+    std::unordered_map<std::string, glm::mat4> parentWorld;  // prim path -> parent world matrix
+};
+
+template <typename T, typename PropMap>
+bool getRawProp(const PropMap& props, const char* name, T& out) {
+    auto it = props.find(name);
+    if (it == props.end() || !it->second.is_attribute()) return false;
+    const tu::Attribute& a = it->second.get_attribute();
+    return a.template get_value<T>(&out);  // default (non time-sampled) value
+}
+
+template <typename AttrT, typename T>
+void getFallback(const AttrT& attr, T& out) {
+    T v;
+    if (attr.get_value().get(kTime, &v)) out = v;
+}
+
+void walkXformNodes(const ty::XformNode& xn, StageInfo& info) {
+    if (xn.prim) {
+        const std::string path = xn.absolute_path.full_path_name();
+        const glm::mat4   world = toGlm(xn.get_world_matrix());
+        info.parentWorld[path] = toGlm(xn.get_parent_world_matrix());
+        info.worldByPath[path] = world;
+        static const bool debug = std::getenv("GPT_USD_DEBUG") != nullptr;
+        if (debug) std::printf("  [usd] %-50s type=%s\n", path.c_str(), xn.prim->type_name().c_str());
+
+        if (const auto* dl = xn.prim->as<tu::DomeLight>()) {
+            if (!info.dome.found) {
+                DomeInfo& d = info.dome;
+                d.found = true;
+                d.world = world;
+                getFallback(dl->intensity, d.intensity);
+                getFallback(dl->exposure, d.exposure);
+                tu::value::color3f c{};
+                c[0] = c[1] = c[2] = 1.0f;
+                getFallback(dl->color, c);
+                d.color = glm::vec3(c[0], c[1], c[2]);
+                if (dl->file.authored()) {
+                    if (auto ap = dl->file.get_value()) {
+                        tu::value::AssetPath asset;
+                        if (ap.value().get(kTime, &asset)) d.file = asset.GetAssetPath();
+                    }
+                }
+                if (d.file.empty()) {
+                    tu::value::AssetPath asset;
+                    if (getRawProp(dl->props, "inputs:texture:file", asset)) d.file = asset.GetAssetPath();
+                }
+                if (!dl->exposure.authored()) getRawProp(dl->props, "inputs:exposure", d.exposure);
+                if (!dl->intensity.authored()) getRawProp(dl->props, "inputs:intensity", d.intensity);
+                if (!dl->color.authored()) {
+                    if (getRawProp(dl->props, "inputs:color", c)) d.color = glm::vec3(c[0], c[1], c[2]);
+                }
+            }
+        } else if (const auto* gc = xn.prim->as<tu::GeomCamera>()) {
+            if (!info.camera.found) {
+                CameraInfo& c = info.camera;
+                c.found = true;
+                c.world = world;
+                getFallback(gc->focalLength, c.focalLength);
+                getFallback(gc->verticalAperture, c.verticalAperture);
+                tu::value::float2 clip{};
+                clip[0] = c.znear;
+                clip[1] = c.zfar;
+                getFallback(gc->clippingRange, clip);
+                c.znear = clip[0];
+                c.zfar  = clip[1];
+            }
+        } else if (const auto* sl = xn.prim->as<tu::DistantLight>()) {
+            DistantLight L;
+            getFallback(sl->intensity, L.intensity);
+            getFallback(sl->exposure, L.exposure);
+            getFallback(sl->angle, L.angleDeg);
+            if (!sl->intensity.authored()) getRawProp(sl->props, "inputs:intensity", L.intensity);
+            if (!sl->exposure.authored()) getRawProp(sl->props, "inputs:exposure", L.exposure);
+            if (!sl->angle.authored()) getRawProp(sl->props, "inputs:angle", L.angleDeg);
+            tu::value::color3f c{};
+            c[0] = c[1] = c[2] = 1.0f;
+            getFallback(sl->color, c);
+            if (!sl->color.authored()) getRawProp(sl->props, "inputs:color", c);
+            L.color = glm::vec3(c[0], c[1], c[2]);
+            // Distant lights emit along their local -Z; store the direction towards the light.
+            L.direction = glm::normalize(glm::mat3(world) * glm::vec3(0, 0, 1));
+            if (std::getenv("GPT_USD_DEBUG"))
+                std::printf("  [usd] DistantLight %s dir(stage)=(%.3f %.3f %.3f) E=%.3f angle=%.2f\n", path.c_str(),
+                            L.direction.x, L.direction.y, L.direction.z, L.intensity * std::exp2(L.exposure), L.angleDeg);
+            info.distant.push_back(L);
+        } else if (const auto* pi = xn.prim->as<tu::PointInstancer>()) {
+            PointInstancerInfo P;
+            P.path  = path;
+            P.world = world;
+            if (pi->prototypes && pi->prototypes.value().has_value()) {
+                const tu::Relationship& rel = pi->prototypes.value();
+                if (rel.is_path()) P.prototypes.push_back(rel.targetPath.full_path_name());
+                for (const auto& tp : rel.targetPathVector) P.prototypes.push_back(tp.full_path_name());
+            }
+            auto getArr = [](const auto& attr, auto& out) {
+                if (!attr.authored()) return;
+                if (auto v = attr.get_value()) v.value().get(kTime, &out);
+            };
+            std::vector<int32_t> idx;
+            std::vector<tu::value::point3f> pos;
+            std::vector<tu::value::quath> ori;
+            std::vector<tu::value::float3> scl;
+            getArr(pi->protoIndices, idx);
+            getArr(pi->positions, pos);
+            getArr(pi->orientations, ori);
+            getArr(pi->scales, scl);
+            P.protoIndices = idx;
+            for (const auto& p : pos) P.positions.emplace_back(p[0], p[1], p[2]);
+            for (const auto& q : ori)
+                P.orientations.emplace_back(tu::value::half_to_float(q.real), tu::value::half_to_float(q.imag[0]),
+                                            tu::value::half_to_float(q.imag[1]), tu::value::half_to_float(q.imag[2]));
+            for (const auto& s : scl) P.scales.emplace_back(s[0], s[1], s[2]);
+            if (!P.prototypes.empty() && !P.protoIndices.empty()) info.instancers.push_back(std::move(P));
+        }
+    }
+    for (const auto& c : xn.children) walkXformNodes(c, info);
+}
+
+// TinyUSDZ v0.9.x composition does not reconstruct PointInstancer prims, so read
+// them straight from the composed layer's PrimSpecs.
+void scanPointInstancerSpecs(const tu::PrimSpec& ps, const std::string& parentPath, StageInfo& info) {
+    const std::string path = parentPath + "/" + ps.name();
+    if (ps.typeName() == "PointInstancer") {
+        PointInstancerInfo P;
+        P.path = path;
+        const auto& props = ps.props();
+        if (auto it = props.find("prototypes"); it != props.end() && it->second.is_relationship()) {
+            const tu::Relationship& rel = it->second.get_relationship();
+            if (rel.is_path()) P.prototypes.push_back(rel.targetPath.full_path_name());
+            for (const auto& tp : rel.targetPathVector) P.prototypes.push_back(tp.full_path_name());
+        }
+        auto attr = [&](const char* name, auto& out) {
+            auto it = props.find(name);
+            if (it != props.end() && it->second.is_attribute()) it->second.get_attribute().get_value(&out);
+        };
+        std::vector<int32_t> idx;
+        std::vector<tu::value::point3f> pos;
+        std::vector<tu::value::quath> ori;
+        std::vector<tu::value::float3> scl;
+        attr("protoIndices", idx);
+        attr("positions", pos);
+        attr("orientations", ori);
+        attr("scales", scl);
+        P.protoIndices = idx;
+        for (const auto& p : pos) P.positions.emplace_back(p[0], p[1], p[2]);
+        for (const auto& q : ori)
+            P.orientations.emplace_back(tu::value::half_to_float(q.real), tu::value::half_to_float(q.imag[0]),
+                                        tu::value::half_to_float(q.imag[1]), tu::value::half_to_float(q.imag[2]));
+        for (const auto& sc : scl) P.scales.emplace_back(sc[0], sc[1], sc[2]);
+        // World transform: the instancer prim if it survived composition, otherwise the
+        // world matrix of the parent of its first prototype (prototypes live under the instancer).
+        if (auto w = info.worldByPath.find(path); w != info.worldByPath.end()) {
+            P.world = w->second;
+        } else if (!P.prototypes.empty()) {
+            if (auto pp = info.parentWorld.find(P.prototypes.front()); pp != info.parentWorld.end()) P.world = pp->second;
+        }
+        const bool known = std::any_of(info.instancers.begin(), info.instancers.end(),
+                                       [&](const PointInstancerInfo& e) { return e.path == path; });
+        if (!known && !P.prototypes.empty() && !P.protoIndices.empty()) info.instancers.push_back(std::move(P));
+    }
+    for (const auto& c : ps.children()) scanPointInstancerSpecs(c, path, info);
+}
+
+struct MeshPlacement {
+    int         tydraMesh;
+    glm::mat4   world;
+    std::string path;
+};
+
+void collectMeshNodes(const ty::Node& n, std::vector<MeshPlacement>& out, std::vector<std::pair<int, glm::mat4>>& cams) {
+    if (n.nodeType == ty::NodeType::Mesh && n.id >= 0) out.push_back({n.id, toGlm(n.global_matrix), n.abs_path});
+    if (n.nodeType == ty::NodeType::Camera && n.id >= 0) cams.emplace_back(n.id, toGlm(n.global_matrix));
+    for (const auto& c : n.children) collectMeshNodes(c, out, cams);
+}
+
+// ---------------------------------------------------------------------------
+//  Materials & textures
+// ---------------------------------------------------------------------------
+struct TextureCache {
+    std::map<std::pair<std::string, bool>, std::pair<int, int>> byKey;  // -> (image index, source channels)
+};
+
+class MaterialBuilder {
+public:
+    MaterialBuilder(const ty::RenderScene& rs, Scene& scene, const UsdLoadOptions& opt, PinnedStaging& staging,
+                    std::string& warn)
+        : rs_(rs), scene_(scene), opt_(opt), staging_(staging), warn_(warn) {}
+
+    TextureSlot slot(int textureId, bool colorData, bool isNormal, bool scalar) {
+        TextureSlot s;
+        if (textureId < 0 || size_t(textureId) >= rs_.textures.size()) return s;
+        const ty::UVTexture& t = rs_.textures[size_t(textureId)];
+        if (t.texture_image_id < 0 || size_t(t.texture_image_id) >= rs_.images.size()) return s;
+        const ty::TextureImage& ti = rs_.images[size_t(t.texture_image_id)];
+        std::string file = ti.asset_identifier;
+        if (file.empty() || !fs::exists(fromUtf8(file))) {
+            warn_ += "texture not found: '" + ti.asset_identifier + "' (" + t.abs_path + ")\n";
+            return s;
+        }
+        const bool srgb = colorData && ti.usdColorSpace != ty::ColorSpace::Raw &&
+                          ti.usdColorSpace != ty::ColorSpace::Lin_sRGB;
+        int srcCh = 4;
+        const int img = loadImage(file, srgb, srcCh);
+        if (img < 0) return s;
+
+        s.image = img;
+        int ch = -1;
+        switch (t.connectedOutputChannel) {
+            case ty::UVTexture::Channel::R: ch = 0; break;
+            case ty::UVTexture::Channel::G: ch = 1; break;
+            case ty::UVTexture::Channel::B: ch = 2; break;
+            case ty::UVTexture::Channel::A: ch = 3; break;
+            default: ch = -1; break;
+        }
+        if (scalar && ch < 0) ch = 0;
+        // Remap to the channel layout stored on the GPU.
+        if (srcCh == 1) ch = (ch < 0 ? -1 : 0);
+        else if (srcCh == 2 && ch >= 0) ch = (ch == 3 ? 1 : 0);
+        if (srgb && srcCh <= 2 && ch >= 0) ch = (ch == 1 || ch == 3) ? 3 : 0;  // grey(+alpha) expanded to RGBA
+        s.channel = ch;
+
+        s.scale = glm::vec4(t.scale[0], t.scale[1], t.scale[2], t.scale[3]);
+        s.bias  = glm::vec4(t.bias[0], t.bias[1], t.bias[2], t.bias[3]);
+        if (isNormal && s.scale == glm::vec4(1.0f) && s.bias == glm::vec4(0.0f)) {
+            // Un-biased normal map: map [0,1] -> [-1,1].
+            s.scale = glm::vec4(2.0f, 2.0f, 2.0f, 1.0f);
+            s.bias  = glm::vec4(-1.0f, -1.0f, -1.0f, 0.0f);
+        }
+        if (t.has_transform2d) {
+            const float r  = glm::radians(t.tx_rotation);
+            const float cr = std::cos(r), sr = std::sin(r);
+            const float sx = t.tx_scale[0], sy = t.tx_scale[1];
+            s.uvRow0 = glm::vec3(sx * cr, -sy * sr, t.tx_translation[0]);
+            s.uvRow1 = glm::vec3(sx * sr, sy * cr, t.tx_translation[1]);
+        }
+        return s;
+    }
+
+    Material build(const ty::RenderMaterial& rm) {
+        Material m;
+        m.name = rm.name;
+        m.path = rm.abs_path;
+        const ty::PreviewSurfaceShader& sh = rm.surfaceShader;
+        auto v3 = [](const ty::vec3& v) { return glm::vec3(v[0], v[1], v[2]); };
+
+        m.baseColor          = v3(sh.diffuseColor.value);
+        m.emissive           = v3(sh.emissiveColor.value);
+        m.metallic           = sh.metallic.value;
+        m.roughness          = sh.roughness.value;
+        m.ior                = sh.ior.value > 0.0f ? sh.ior.value : 1.5f;
+        m.opacity            = sh.opacity.value;
+        m.opacityThreshold   = sh.opacityThreshold.value;
+        m.clearcoat          = sh.clearcoat.value;
+        m.clearcoatRoughness = sh.clearcoatRoughness.value;
+
+        m.baseColorTex = slot(sh.diffuseColor.texture_id, true, false, false);
+        m.emissiveTex  = slot(sh.emissiveColor.texture_id, true, false, false);
+        m.metallicTex  = slot(sh.metallic.texture_id, false, false, true);
+        m.roughnessTex = slot(sh.roughness.texture_id, false, false, true);
+        m.opacityTex   = slot(sh.opacity.texture_id, false, false, true);
+        m.clearcoatTex = slot(sh.clearcoat.texture_id, false, false, true);
+        m.normalTex    = slot(sh.normal.texture_id, false, true, false);
+        if (m.baseColorTex.valid()) m.baseColor = glm::vec3(1.0f);  // texture overrides the fallback value
+        if (m.emissiveTex.valid() && m.emissive == glm::vec3(0.0f)) m.emissive = glm::vec3(1.0f);
+
+        // Opacity interpretation:
+        //   threshold > 0 or opacity texture   -> alpha cut-out (leaves, fences, decals)
+        //   constant opacity < 1               -> thin-walled glass with transmission = 1 - opacity
+        //   material named *glass* / *glazing* -> thin-walled glass (Blender does not export transmission)
+        if (m.opacityThreshold > 0.0f || m.opacityTex.valid()) {
+            m.alphaCutout = true;
+            if (m.opacityThreshold <= 0.0f) m.opacityThreshold = 0.5f;
+        } else if (m.opacity < 0.999f) {
+            m.thinGlass    = true;
+            m.transmission = std::clamp(1.0f - m.opacity, 0.0f, 1.0f);
+        }
+        if (opt_.glassByName && !m.alphaCutout) {
+            const std::string n = toLower(m.name + " " + m.path);
+            if (n.find("glass") != std::string::npos || n.find("glazing") != std::string::npos) {
+                m.thinGlass    = true;
+                m.transmission = std::max(m.transmission, 1.0f);
+                m.metallic     = 0.0f;
+            }
+        }
+        return m;
+    }
+
+private:
+    int loadImage(const std::string& file, bool srgb, int& srcCh) {
+        const auto key = std::make_pair(file, srgb);
+        if (auto it = cache_.byKey.find(key); it != cache_.byKey.end()) {
+            srcCh = it->second.second;
+            return it->second.first;
+        }
+        std::string err;
+        auto img = loadTextureImage(file, srgb, opt_.previewMaxSize, staging_, srcCh, err);
+        int index = -1;
+        if (img) {
+            index = int(scene_.images.size());
+            scene_.stats.textureBytes += img->gpuBytes;
+            if (opt_.verbose)
+                std::printf("  [tex] %-60s %5dx%-5d %dch %2d-bit%s\n", toUtf8(fromUtf8(file).filename()).c_str(),
+                            img->width, img->height, img->gpuChannels, img->bitsPerChannel, srgb ? " sRGB" : "");
+            scene_.images.push_back(std::move(img));
+        } else {
+            warn_ += err + "\n";
+        }
+        cache_.byKey[key] = {index, srcCh};
+        return index;
+    }
+
+    const ty::RenderScene& rs_;
+    Scene&                 scene_;
+    const UsdLoadOptions&  opt_;
+    PinnedStaging&         staging_;
+    std::string&           warn_;
+    TextureCache           cache_;
+};
+
+std::string resolveAssetPath(const std::string& asset, const std::string& baseDir) {
+    if (asset.empty()) return {};
+    fs::path p = fromUtf8(asset);
+    if (p.is_relative()) p = fromUtf8(baseDir) / p;
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(p, ec);
+    return toUtf8(ec ? p : canon);
+}
+
+}  // namespace
+
+// ===========================================================================
+bool setupEnvironment(Scene& scene, const std::string& envPath, std::string& err) {
+    EnvironmentLight& env = scene.env;
+    env.releaseDevice();
+    PinnedStaging staging;
+    const float* pixels = nullptr;
+    int W = 0, H = 0;
+    std::vector<float> procedural;
+
+    if (!envPath.empty()) {
+        env.image = loadEnvironmentImage(envPath, staging, &pixels, err);
+        if (!env.image) return false;
+        W = env.image->width;
+        H = env.image->height;
+        env.path = envPath;
+        env.procedural = false;
+    } else {
+        // Clear sky + sun.  If the stage has a distant light the sky carries no sun disc.
+        glm::vec3 sunDir = glm::normalize(glm::vec3(0.45f, 0.75f, 0.35f));
+        float sunRad = 8000.0f;
+        if (!scene.distantLights.empty()) sunRad = 0.0f;
+        // The procedural sky lives in dome-local space; express the sun direction there.
+        sunDir = glm::normalize(glm::transpose(env.localToWorld) * sunDir);
+        W = 2048;
+        H = 1024;
+        procedural = makeProceduralSky(W, H, sunDir, sunRad);
+        pixels = procedural.data();
+        env.image = createFloatImage(pixels, W, H, "<procedural sky>");
+        env.path = "<procedural sky>";
+        env.procedural = true;
+    }
+    buildEnvironmentCdf(pixels, W, H, env);
+    computeEnvironmentStats(pixels, W, H, env);
+    env.valid = true;
+    return true;
+}
+
+bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& scene, std::string& err) {
+    const auto t0 = std::chrono::steady_clock::now();
+    scene.sourcePath = path;
+    std::string warn;
+
+    // ---- 1. Stage + composition ------------------------------------------------
+    tu::Stage stage;
+    tu::Layer composedLayer;
+    if (!loadComposedStage(path, stage, composedLayer, warn, err)) {
+        err = "TinyUSDZ failed to load '" + path + "':\n" + err;
+        return false;
+    }
+    const std::string baseDir = tu::io::GetBaseDir(path);
+
+    // ---- 2. Tydra render scene (triangulated, single-indexed meshes) -------------
+    ty::RenderScene rs;
+    {
+        ty::RenderSceneConverterEnv cenv(stage);
+        cenv.mesh_config.triangulate                    = true;
+        cenv.mesh_config.build_vertex_indices           = true;
+        cenv.mesh_config.compute_normals                = true;
+        cenv.mesh_config.compute_tangents_and_binormals = false;
+        cenv.scene_config.load_texture_assets           = false;  // OpenImageIO decodes textures
+        cenv.material_config.preserve_texel_bitdepth    = true;
+        cenv.material_config.allow_texture_load_failure = true;
+        cenv.material_config.allow_missing_asset        = true;
+        cenv.usd_filename = path;
+        cenv.set_search_paths({baseDir});
+        ty::RenderSceneConverter conv;
+        if (!conv.ConvertToRenderScene(cenv, &rs)) {
+            err = "Tydra RenderScene conversion failed:\n" + conv.GetError();
+            return false;
+        }
+        if (!conv.GetWarning().empty()) warn += conv.GetWarning();
+        rs.buffers.clear();  // raw texture file bytes - we re-read with OpenImageIO
+        rs.buffers.shrink_to_fit();
+    }
+    scene.metersPerUnit    = stage.metas().metersPerUnit.get_value();
+    scene.convertedFromZUp = stage.metas().upAxis.get_value() == tu::Axis::Z;
+    scene.stats.meshPrimsInUsd = rs.meshes.size();
+
+    // ---- 3. Materials + textures ----------------------------------------------------
+    PinnedStaging staging;
+    MaterialBuilder mb(rs, scene, opt, staging, warn);
+    std::vector<uint32_t> materialRemap(rs.materials.size());
+    for (size_t i = 0; i < rs.materials.size(); ++i) {
+        materialRemap[i] = uint32_t(scene.materials.size());
+        scene.materials.push_back(mb.build(rs.materials[i]));
+    }
+    const uint32_t defaultMaterial = uint32_t(scene.materials.size());
+    {
+        Material def;
+        def.name      = "<default>";
+        def.baseColor = glm::vec3(0.6f);
+        def.roughness = 0.6f;
+        scene.materials.push_back(def);
+    }
+
+    // ---- 4. Lights, cameras and point instancers from the Xform hierarchy -------
+    StageInfo info;
+    {
+        ty::XformNode root;
+        if (ty::BuildXformNodeFromStage(stage, &root)) walkXformNodes(root, info);
+        for (const auto& kv : composedLayer.primspecs()) scanPointInstancerSpecs(kv.second, "", info);
+    }
+
+    // ---- 5. Meshes (de-duplicated by content => shared BLAS) ---------------------
+    std::vector<int> tydraToMesh(rs.meshes.size(), -1);
+    std::unordered_multimap<uint64_t, uint32_t> byHash;
+    for (size_t i = 0; i < rs.meshes.size(); ++i) {
+        Mesh m;
+        if (!extractMesh(rs.meshes[i], materialRemap, defaultMaterial, m, warn)) continue;
+        int found = -1;
+        auto range = byHash.equal_range(m.contentHash);
+        for (auto it = range.first; it != range.second; ++it)
+            if (sameMeshContent(scene.meshes[it->second], m)) { found = int(it->second); break; }
+        if (found < 0) {
+            found = int(scene.meshes.size());
+            byHash.emplace(m.contentHash, uint32_t(found));
+            scene.meshes.push_back(std::move(m));
+        }
+        tydraToMesh[i] = found;
+    }
+
+    std::vector<MeshPlacement>               placements;
+    std::vector<std::pair<int, glm::mat4>>   cameras;
+    for (const auto& n : rs.nodes) collectMeshNodes(n, placements, cameras);
+
+    // Point-instancer prototypes are not rendered in place.
+    std::vector<std::string> protoPaths;
+    for (const auto& pi : info.instancers) protoPaths.insert(protoPaths.end(), pi.prototypes.begin(), pi.prototypes.end());
+    auto prototypeOf = [&](const std::string& p) -> int {
+        for (size_t i = 0; i < protoPaths.size(); ++i)
+            if (startsWithPath(p, protoPaths[i])) return int(i);
+        return -1;
+    };
+
+    // Up-axis conversion: Z-up (Blender default) -> Y-up.  (x, y, z) -> (x, z, -y)
+    glm::mat4 C(1.0f);
+    if (scene.convertedFromZUp) {
+        C[1] = glm::vec4(0, 0, -1, 0);
+        C[2] = glm::vec4(0, 1, 0, 0);
+    }
+    const glm::mat3 C3(C);
+
+    for (const auto& pl : placements) {
+        if (pl.tydraMesh >= int(tydraToMesh.size()) || tydraToMesh[size_t(pl.tydraMesh)] < 0) continue;
+        if (prototypeOf(pl.path) >= 0) continue;
+        scene.instances.push_back({uint32_t(tydraToMesh[size_t(pl.tydraMesh)]), C * pl.world, pl.path});
+    }
+
+    for (const auto& pi : info.instancers) {
+        size_t created = 0;
+        for (size_t i = 0; i < pi.protoIndices.size(); ++i) {
+            const int pidx = pi.protoIndices[i];
+            if (pidx < 0 || size_t(pidx) >= pi.prototypes.size()) continue;
+            const std::string& proto = pi.prototypes[size_t(pidx)];
+            glm::mat4 pointXf(1.0f);
+            if (i < pi.positions.size()) pointXf = glm::translate(pointXf, pi.positions[i]);
+            if (i < pi.orientations.size()) pointXf = pointXf * glm::mat4_cast(glm::normalize(pi.orientations[i]));
+            if (i < pi.scales.size()) pointXf = glm::scale(pointXf, pi.scales[i]);
+            glm::mat4 protoParentInv(1.0f);
+            if (auto it = info.parentWorld.find(proto); it != info.parentWorld.end()) protoParentInv = glm::inverse(it->second);
+            for (const auto& pl : placements) {
+                if (!startsWithPath(pl.path, proto) || tydraToMesh[size_t(pl.tydraMesh)] < 0) continue;
+                const glm::mat4 world = pi.world * pointXf * protoParentInv * pl.world;
+                scene.instances.push_back({uint32_t(tydraToMesh[size_t(pl.tydraMesh)]), C * world, pl.path});
+                ++created;
+            }
+        }
+        if (opt.verbose) std::printf("  [instancer] %s : %zu points -> %zu instances\n", pi.path.c_str(), pi.protoIndices.size(), created);
+    }
+
+    // ---- 6. Camera --------------------------------------------------------------------
+    if (info.camera.found) {
+        const CameraInfo& c = info.camera;
+        const glm::mat4 w = C * c.world;
+        scene.camera.valid     = true;
+        scene.camera.position  = glm::vec3(w[3]);
+        scene.camera.forward   = glm::normalize(glm::mat3(w) * glm::vec3(0, 0, -1));
+        const float yfov       = 2.0f * std::atan(0.5f * c.verticalAperture / std::max(c.focalLength, 1e-3f));
+        scene.camera.vfovDeg   = (std::isfinite(yfov) && yfov > 0.01f && yfov < 3.0f) ? glm::degrees(yfov) : 50.0f;
+        scene.camera.nearPlane = std::max(c.znear, 1e-4f);
+        scene.camera.farPlane  = std::max(c.zfar, scene.camera.nearPlane * 10.0f);
+    } else if (!cameras.empty()) {
+        const auto& [camId, camWorld] = cameras.front();
+        if (camId >= 0 && size_t(camId) < rs.cameras.size()) {
+            ty::RenderCamera rc = rs.cameras[size_t(camId)];
+            const glm::mat4 w = C * camWorld;
+            scene.camera.valid     = true;
+            scene.camera.position  = glm::vec3(w[3]);
+            scene.camera.forward   = glm::normalize(glm::mat3(w) * glm::vec3(0, 0, -1));
+            const float yfov       = rc.yfov();
+            scene.camera.vfovDeg   = (std::isfinite(yfov) && yfov > 0.01f && yfov < 3.0f) ? glm::degrees(yfov) : 50.0f;
+            scene.camera.nearPlane = std::max(rc.znear, 1e-4f);
+            scene.camera.farPlane  = std::max(rc.zfar, scene.camera.nearPlane * 10.0f);
+        }
+    }
+
+    // ---- 7. Lights -----------------------------------------------------------------------
+    for (DistantLight L : info.distant) {
+        L.direction = glm::normalize(C3 * L.direction);
+        scene.distantLights.push_back(L);
+    }
+    std::string envFile = opt.envOverride;
+    if (info.dome.found) {
+        const glm::mat3 R = C3 * glm::mat3(info.dome.world);
+        scene.env.localToWorld = glm::mat3(glm::normalize(R[0]), glm::normalize(R[1]), glm::normalize(R[2]));
+        scene.env.intensity    = info.dome.intensity;
+        scene.env.exposure     = info.dome.exposure;
+        scene.env.color        = info.dome.color;
+        if (envFile.empty()) envFile = resolveAssetPath(info.dome.file, baseDir);
+    } else {
+        // USD dome textures are +Y-pole; in a Z-up stage the authoring convention is a pole along +Z.
+        scene.env.localToWorld = glm::mat3(1.0f);
+    }
+    if (!envFile.empty() && !fs::exists(fromUtf8(envFile))) {
+        warn += "dome light texture not found: '" + envFile + "' - using procedural sky\n";
+        envFile.clear();
+    }
+    {
+        std::string envErr;
+        if (!setupEnvironment(scene, envFile, envErr)) {
+            warn += "environment load failed (" + envErr + ") - using procedural sky\n";
+            if (!setupEnvironment(scene, "", envErr)) {
+                err = "failed to create procedural sky: " + envErr;
+                return false;
+            }
+        }
+    }
+
+    // ---- 8. Statistics ------------------------------------------------------------------
+    scene.computeBounds();
+    for (const auto& m : scene.meshes) scene.stats.uniqueTriangles += m.triangleCount();
+    for (const auto& inst : scene.instances) {
+        const Mesh& m = scene.meshes[inst.mesh];
+        scene.stats.instancedTriangles += m.triangleCount();
+        for (uint32_t t = 0; t < m.triangleCount(); ++t)
+            if (scene.materials[m.triMaterial[t]].isEmissive()) ++scene.stats.emissiveTriangles;
+    }
+    scene.stats.loadSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    if (opt.verbose) {
+        if (!warn.empty()) std::printf("USD warnings:\n%s", warn.c_str());
+        std::printf("Scene '%s'\n", path.c_str());
+        std::printf("  upAxis %s%s, metersPerUnit %.4g\n", scene.convertedFromZUp ? "Z" : "Y",
+                    scene.convertedFromZUp ? " (converted to Y-up)" : "", scene.metersPerUnit);
+        std::printf("  %zu USD mesh prims -> %zu unique meshes (BLAS), %zu instances (TLAS)\n",
+                    scene.stats.meshPrimsInUsd, scene.meshes.size(), scene.instances.size());
+        std::printf("  %zu unique / %zu instanced triangles, %zu emissive\n", scene.stats.uniqueTriangles,
+                    scene.stats.instancedTriangles, scene.stats.emissiveTriangles);
+        std::printf("  %zu materials, %zu textures (%.1f MB VRAM)\n", scene.materials.size(), scene.images.size(),
+                    double(scene.stats.textureBytes) / (1024.0 * 1024.0));
+        std::printf("  environment: %s (%dx%d)%s\n", scene.env.path.c_str(), scene.env.image ? scene.env.image->width : 0,
+                    scene.env.image ? scene.env.image->height : 0, info.dome.found ? "" : "  [no UsdLuxDomeLight]");
+        std::printf("  distant lights: %zu, camera: %s\n", scene.distantLights.size(), scene.camera.valid ? "from USD" : "auto");
+        std::printf("  loaded in %.2f s\n", scene.stats.loadSeconds);
+    }
+    return true;
+}
+
+}  // namespace gpt

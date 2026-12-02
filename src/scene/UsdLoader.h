@@ -1,0 +1,31 @@
+#pragma once
+// ============================================================================
+//  OpenUSD (.usdc / .usda / .usdz) ingestion via TinyUSDZ + Tydra.
+//   - composition (sublayers / references / payloads / inherits / variants)
+//   - triangle meshes with GeomSubset material binding
+//   - instancing: identical mesh content (USD instanceable prototypes, Blender
+//     linked duplicates, PointInstancer prototypes) is de-duplicated so each
+//     unique mesh becomes ONE compacted BLAS, placed many times in the TLAS
+//   - UsdPreviewSurface materials + UsdUVTexture images (OpenImageIO -> CUDA)
+//   - UsdLuxDomeLight (equirect .exr, intensity, exposure, transform) with a
+//     GPU-built 2D importance-sampling CDF, UsdLuxDistantLight, emissive meshes
+// ============================================================================
+#include "scene/Scene.h"
+
+#include <string>
+
+namespace gpt {
+
+struct UsdLoadOptions {
+    std::string envOverride;          // replace/define the dome light texture
+    int         previewMaxSize = 1024;// max texture size for the GL navigation renderer
+    bool        glassByName    = true;// materials named *glass*/*glazing* become thin glass
+    bool        verbose        = true;
+};
+
+bool loadUsdScene(const std::string& path, const UsdLoadOptions& options, Scene& scene, std::string& err);
+
+// Loads options.envOverride (or a procedural sky if empty) when the stage has no dome light.
+bool setupEnvironment(Scene& scene, const std::string& envPath, std::string& err);
+
+}  // namespace gpt
