@@ -18,9 +18,18 @@ namespace gpt {
 
 struct UsdLoadOptions {
     std::string envOverride;          // replace/define the dome light texture
-    int         previewMaxSize = 1024;// max texture size for the GL navigation renderer
+    int         previewMaxSize = 1024;// upper bound for GL navigation-renderer textures
     bool        glassByName    = true;// materials named *glass*/*glazing* become thin glass
     bool        verbose        = true;
+
+    // VRAM texture budget.  By default the path-tracer textures get kTextureVramShare of the
+    // GPU's total VRAM and the GL previews kPreviewVramShare; the largest power-of-two
+    // resolution cap that fits is chosen, so 8 GB GPUs downscale more than 16 GB ones.
+    size_t textureBudgetMB = 0;       // 0 = automatic; otherwise explicit path-tracer texture budget
+    int    maxTextureSize  = 0;       // 0 = automatic; otherwise force this max resolution (px)
+
+    static constexpr double kTextureVramShare = 0.45;
+    static constexpr double kPreviewVramShare = 0.06;
 };
 
 bool loadUsdScene(const std::string& path, const UsdLoadOptions& options, Scene& scene, std::string& err);

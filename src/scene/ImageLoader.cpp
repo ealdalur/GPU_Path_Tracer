@@ -7,21 +7,33 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 
 namespace gpt {
 
 // ---------------------------------------------------------------------------
-PinnedStaging::~PinnedStaging() {
-    if (ptr_) cudaFreeHost(ptr_);
+PinnedStaging::~PinnedStaging() { release(); }
+
+void PinnedStaging::release() {
+    if (!ptr_) return;
+    if (pinned_) cudaFreeHost(ptr_);
+    else std::free(ptr_);
+    ptr_      = nullptr;
+    capacity_ = 0;
 }
 
 void* PinnedStaging::get(size_t bytes) {
     if (bytes > capacity_) {
-        if (ptr_) CUDA_CHECK(cudaFreeHost(ptr_));
-        ptr_ = nullptr;
         const size_t newCap = std::max(bytes, capacity_ + capacity_ / 2);
-        CUDA_CHECK(cudaMallocHost(&ptr_, newCap));
+        release();
+        if (pinned_) {
+            CUDA_CHECK(cudaMallocHost(&ptr_, newCap));
+        } else {
+            ptr_ = std::malloc(newCap);
+            if (!ptr_) throw std::bad_alloc();
+        }
         capacity_ = newCap;
     }
     return ptr_;
@@ -41,6 +53,59 @@ const std::vector<uint16_t>& srgb16ToLinear16Lut() {
         return t;
     }();
     return lut;
+}
+
+// 8-bit sRGB <-> linear lookup tables for gamma-correct downsampling.
+const float* srgb8ToLinearLut() {
+    static const std::vector<float> lut = [] {
+        std::vector<float> t(256);
+        for (int i = 0; i < 256; ++i) t[i] = srgbToLinear(float(i) / 255.0f);
+        return t;
+    }();
+    return lut.data();
+}
+uint8_t linearToSrgb8(float l) {
+    static const std::vector<uint8_t> lut = [] {
+        std::vector<uint8_t> t(4096);
+        for (int i = 0; i < 4096; ++i) {
+            const float x = float(i) / 4095.0f;
+            const float s = x <= 0.0031308f ? 12.92f * x : 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f;
+            t[i] = uint8_t(std::clamp(s, 0.0f, 1.0f) * 255.0f + 0.5f);
+        }
+        return t;
+    }();
+    return lut[size_t(std::clamp(l, 0.0f, 1.0f) * 4095.0f + 0.5f)];
+}
+
+// In-place 2x2 box downsample (each output pixel only reads source pixels at or after
+// its own offset, so the buffer can be reused).  8-bit sRGB colour channels are
+// averaged in linear light; alpha and data channels are averaged directly.
+template <typename T>
+void halveInPlace(T* p, int& W, int& H, int ch, bool srgbColor) {
+    const int W2 = std::max(1, W / 2), H2 = std::max(1, H / 2);
+    const float* dec = srgb8ToLinearLut();
+    for (int y = 0; y < H2; ++y) {
+        const int y0 = std::min(2 * y, H - 1), y1 = std::min(2 * y + 1, H - 1);
+        for (int x = 0; x < W2; ++x) {
+            const int x0 = std::min(2 * x, W - 1), x1 = std::min(2 * x + 1, W - 1);
+            const T* a = p + (size_t(y0) * W + x0) * ch;
+            const T* b = p + (size_t(y0) * W + x1) * ch;
+            const T* c = p + (size_t(y1) * W + x0) * ch;
+            const T* d = p + (size_t(y1) * W + x1) * ch;
+            T* o = p + (size_t(y) * W2 + x) * ch;
+            for (int k = 0; k < ch; ++k) {
+                if constexpr (sizeof(T) == 1) {
+                    if (srgbColor && k < 3) {
+                        o[k] = linearToSrgb8(0.25f * (dec[a[k]] + dec[b[k]] + dec[c[k]] + dec[d[k]]));
+                        continue;
+                    }
+                }
+                o[k] = T((uint32_t(a[k]) + b[k] + c[k] + d[k] + 2u) / 4u);
+            }
+        }
+    }
+    W = W2;
+    H = H2;
 }
 
 cudaChannelFormatDesc channelDesc(int channels, int bits) {
@@ -73,9 +138,9 @@ void uploadToArray(GpuImage& img, const void* pixels, bool envMap) {
 // Box-filtered RGBA8 preview for the GL rasterizer.
 template <typename T>
 void buildPreview(GpuImage& img, const T* src, int previewMax) {
-    const int maxDim = std::max(img.width, img.height);
-    const int f  = std::max(1, (maxDim + previewMax - 1) / previewMax);
-    const int pw = std::max(1, img.width / f), ph = std::max(1, img.height / f);
+    int pw = 0, ph = 0;
+    previewSize(img.width, img.height, previewMax, pw, ph);
+    const int f = std::max(1, (std::max(img.width, img.height) + previewMax - 1) / previewMax);
     img.previewWidth  = pw;
     img.previewHeight = ph;
     img.preview.resize(size_t(pw) * ph * 4);
@@ -135,7 +200,44 @@ void finalizeChannels(T* buf, size_t pixelCount, int srcCh, int dstCh, T one) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-std::unique_ptr<GpuImage> loadTextureImage(const std::string& path, bool srgb, int previewMaxSize,
+void textureGpuLayout(int srcChannels, bool is8bit, bool srgb, int& gpuChannels, int& bitsPerChannel) {
+    bitsPerChannel = is8bit ? 8 : 16;
+    if (srgb) gpuChannels = 4;                              // colour: always RGBA (hardware sRGB decode on uchar4)
+    else gpuChannels = srcChannels >= 3 ? 4 : srcChannels;  // data: 1, 2 or 4 channels
+}
+
+void downscaledSize(int width, int height, int maxDimension, int& outWidth, int& outHeight) {
+    outWidth  = width;
+    outHeight = height;
+    if (maxDimension <= 0) return;
+    while (std::max(outWidth, outHeight) > maxDimension && (outWidth > 1 || outHeight > 1)) {
+        outWidth  = std::max(1, outWidth / 2);
+        outHeight = std::max(1, outHeight / 2);
+    }
+}
+
+void previewSize(int width, int height, int previewMax, int& outWidth, int& outHeight) {
+    const int f = std::max(1, (std::max(width, height) + previewMax - 1) / previewMax);
+    outWidth  = std::max(1, width / f);
+    outHeight = std::max(1, height / f);
+}
+
+bool queryTextureInfo(const std::string& path, bool srgb, TextureInfo& info, std::string& err) {
+    auto in = OIIO::ImageInput::open(path);
+    if (!in) {
+        err = "OpenImageIO: cannot open '" + path + "': " + OIIO::geterror();
+        return false;
+    }
+    const OIIO::ImageSpec& spec = in->spec();
+    info.width  = spec.width;
+    info.height = spec.height;
+    const bool is8bit = spec.format.basetype == OIIO::TypeDesc::UINT8 || spec.format.basetype == OIIO::TypeDesc::INT8;
+    textureGpuLayout(std::clamp(spec.nchannels, 1, 4), is8bit, srgb, info.gpuChannels, info.bitsPerChannel);
+    in->close();
+    return info.width > 0 && info.height > 0;
+}
+
+std::unique_ptr<GpuImage> loadTextureImage(const std::string& path, bool srgb, int maxDimension, int previewMaxSize,
                                            PinnedStaging& staging, int& sourceChannels, std::string& err) {
     auto in = OIIO::ImageInput::open(path);
     if (!in) {
@@ -152,10 +254,8 @@ std::unique_ptr<GpuImage> loadTextureImage(const std::string& path, bool srgb, i
     }
 
     const bool is8bit = spec.format.basetype == OIIO::TypeDesc::UINT8 || spec.format.basetype == OIIO::TypeDesc::INT8;
-    const int  bits   = is8bit ? 8 : 16;
-    int dstCh;
-    if (srgb) dstCh = 4;                    // colour: always RGBA (hardware sRGB decode on uchar4)
-    else dstCh = srcCh >= 3 ? 4 : srcCh;    // data: 1, 2 or 4 channels
+    int dstCh = 4, bits = 8;
+    textureGpuLayout(srcCh, is8bit, srgb, dstCh, bits);
 
     const size_t bpc        = size_t(bits / 8);
     const size_t pixelCount = size_t(W) * size_t(H);
@@ -170,24 +270,34 @@ std::unique_ptr<GpuImage> loadTextureImage(const std::string& path, bool srgb, i
 
     auto img = std::make_unique<GpuImage>();
     img->path           = path;
-    img->width          = W;
-    img->height         = H;
+    img->sourceWidth    = W;
+    img->sourceHeight   = H;
     img->gpuChannels    = dstCh;
     img->bitsPerChannel = bits;
     img->srgb           = srgb;
 
+    // Downscale to the VRAM-budget cap (2x2 box steps), then build the GL preview.
+    int w = W, h = H;
     if (bits == 8) {
         auto* p = static_cast<uint8_t*>(buf);
         finalizeChannels<uint8_t>(p, pixelCount, srcCh, dstCh, 255);
+        while (maxDimension > 0 && std::max(w, h) > maxDimension && (w > 1 || h > 1)) halveInPlace(p, w, h, dstCh, srgb);
+        img->width  = w;
+        img->height = h;
         buildPreview<uint8_t>(*img, p, previewMaxSize);
     } else {
         auto* p = static_cast<uint16_t*>(buf);
         finalizeChannels<uint16_t>(p, pixelCount, srcCh, dstCh, 65535);
+        // 16-bit colour is averaged in its encoded space (rare in practice).
+        while (maxDimension > 0 && std::max(w, h) > maxDimension && (w > 1 || h > 1)) halveInPlace(p, w, h, dstCh, false);
+        img->width  = w;
+        img->height = h;
         buildPreview<uint16_t>(*img, p, previewMaxSize);
         if (srgb) {
             // Hardware sRGB decode is 8-bit only: linearise 16-bit colour on the CPU.
             const auto& lut = srgb16ToLinear16Lut();
-            for (size_t i = 0; i < pixelCount; ++i)
+            const size_t n = size_t(w) * size_t(h);
+            for (size_t i = 0; i < n; ++i)
                 for (int c = 0; c < 3; ++c) p[i * 4 + c] = lut[p[i * 4 + c]];
         }
     }

@@ -65,6 +65,8 @@ struct CliOptions {
     bool        noVsync = false;
     bool        noGlassByName = false;
     bool        hideHud = false;
+    int         textureBudgetMB = 0;
+    int         maxTextureSize = 0;
     float       envRotation = 0.0f;
 };
 
@@ -83,7 +85,9 @@ void printUsage() {
         "  --exit                 quit after --screenshot\n"
         "  --no-vsync             disable vsync\n"
         "  --no-glass-by-name     don't treat materials named *glass* as thin glass\n"
-        "  --hide-hud             start with the HUD hidden\n");
+        "  --hide-hud             start with the HUD hidden\n"
+        "  --texture-budget-mb <n> path-tracer texture VRAM budget (default: 45%% of the GPU's VRAM)\n"
+        "  --max-texture-size <n> force the max texture resolution in px (default: chosen from the budget)\n");
 }
 
 bool parseCli(int argc, char** argv, CliOptions& o) {
@@ -114,6 +118,8 @@ bool parseCli(int argc, char** argv, CliOptions& o) {
         else if (a == "--no-vsync") o.noVsync = true;
         else if (a == "--no-glass-by-name") o.noGlassByName = true;
         else if (a == "--hide-hud") o.hideHud = true;
+        else if (a == "--texture-budget-mb") o.textureBudgetMB = std::max(0, std::atoi(next("--texture-budget-mb")));
+        else if (a == "--max-texture-size") o.maxTextureSize = std::max(0, std::atoi(next("--max-texture-size")));
         else if (!a.empty() && a[0] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return false; }
         else o.scenePath = a;
     }
@@ -181,7 +187,7 @@ std::string modeName(RenderMode m) {
 
 void initCamera(Camera& cam, const Scene& scene, RenderSettings& s) {
     const float r = std::max(scene.radius(), 1e-3f);
-    s.moveSpeed = std::clamp(r * 0.12f, 0.05f, 500.0f);
+    s.moveSpeed = std::clamp(r * 0.015f, 0.00625f, 62.5f);
     s.livePosEpsilon = r * 1e-5f;
     if (scene.camera.valid) {
         cam.position  = scene.camera.position;
@@ -253,6 +259,8 @@ int main(int argc, char** argv) {
             UsdLoadOptions lo;
             lo.envOverride = cli.envPath;
             lo.glassByName = !cli.noGlassByName;
+            lo.textureBudgetMB = size_t(cli.textureBudgetMB);
+            lo.maxTextureSize  = cli.maxTextureSize;
             std::string err;
             if (!loadUsdScene(cli.scenePath, lo, scene, err)) throw std::runtime_error(err);
         }
@@ -365,9 +373,21 @@ int main(int argc, char** argv) {
                     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: running = false; break;
                     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: resized = true; break;
                     case SDL_EVENT_KEY_DOWN: {
-                        if (e.key.repeat) break;
-                        if (hud.wantsKeyboard() && !mouseCaptured) break;
                         const SDL_Keycode k = e.key.key;
+                        // Esc quits (unless a HUD text field is being edited, where Esc cancels the edit).
+                        if (k == SDLK_ESCAPE && !hud.wantsTextInput()) {
+                            running = false;
+                            break;
+                        }
+                        if (hud.wantsKeyboard() && !mouseCaptured) break;
+                        // Exposure: '+' / '-' (main row or keypad), 0.25 EV per press, repeats while held.
+                        // Tone mapping only, so it never restarts path-tracer accumulation.
+                        if (k == SDLK_EQUALS || k == SDLK_PLUS || k == SDLK_KP_PLUS || k == SDLK_MINUS || k == SDLK_KP_MINUS) {
+                            const float step = (k == SDLK_MINUS || k == SDLK_KP_MINUS) ? -0.25f : 0.25f;
+                            settings.exposureEV = std::clamp(settings.exposureEV + step, -10.0f, 10.0f);
+                            break;
+                        }
+                        if (e.key.repeat) break;
                         if (k == SDLK_T) enterMode(RenderMode::Progressive);
                         else if (k == SDLK_L) enterMode(mode == RenderMode::Live ? RenderMode::Raster : RenderMode::Live);
                         else if (k == SDLK_R) enterMode(RenderMode::Raster);
@@ -375,10 +395,6 @@ int main(int argc, char** argv) {
                         else if (k == SDLK_TAB) setCapture(!mouseCaptured, false);
                         else if (e.key.scancode == SDL_SCANCODE_GRAVE && (e.key.mod & SDL_KMOD_SHIFT)) setCapture(!mouseCaptured, false);
                         else if (k == SDLK_F12) screenshotRequested = true;
-                        else if (k == SDLK_ESCAPE) {
-                            if (mouseCaptured) setCapture(false, false);
-                            else if (mode != RenderMode::Raster) enterMode(RenderMode::Raster);
-                        }
                         break;
                     }
                     case SDL_EVENT_MOUSE_BUTTON_DOWN:

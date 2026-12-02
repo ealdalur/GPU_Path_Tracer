@@ -55,6 +55,7 @@ public:
     bool processEvent(const SDL_Event& e);  // returns true if ImGui consumed it
     bool wantsMouse() const;
     bool wantsKeyboard() const;
+    bool wantsTextInput() const;  // a HUD text field is being edited
 
     void       beginFrame();
     HudActions draw(RenderSettings& s, const HudStats& stats);

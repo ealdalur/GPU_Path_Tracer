@@ -86,8 +86,10 @@ public:
     GpuImage& operator=(const GpuImage&) = delete;
 
     std::string         path;
-    int                 width          = 0;
+    int                 width          = 0;   // resolution on the GPU (after VRAM-budget downscaling)
     int                 height         = 0;
+    int                 sourceWidth    = 0;   // resolution of the file
+    int                 sourceHeight   = 0;
     int                 gpuChannels    = 0;   // 1, 2 or 4
     int                 bitsPerChannel = 8;   // 8, 16 or 32 (float)
     bool                srgb           = false;
@@ -155,7 +157,12 @@ struct SceneStats {
     size_t uniqueTriangles    = 0;
     size_t instancedTriangles = 0;
     size_t emissiveTriangles  = 0;
-    size_t textureBytes       = 0;
+    size_t textureBytes       = 0;   // path-tracer textures actually on the GPU
+    size_t textureBytesFullRes = 0;  // ... what they would take at full resolution
+    size_t previewBytes       = 0;   // GL navigation previews (approx., incl. mips)
+    int    textureCap         = 0;   // max path-tracer texture size chosen by the VRAM budget (0 = full)
+    size_t texturesDownsized  = 0;   // how many textures were reduced to textureCap
+    int    previewCap         = 1024;
     size_t meshPrimsInUsd     = 0;
     double loadSeconds        = 0.0;
 };

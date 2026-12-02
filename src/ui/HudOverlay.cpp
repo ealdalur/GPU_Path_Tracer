@@ -62,6 +62,7 @@ bool HudOverlay::processEvent(const SDL_Event& e) {
 }
 bool HudOverlay::wantsMouse() const { return visible && ImGui::GetIO().WantCaptureMouse; }
 bool HudOverlay::wantsKeyboard() const { return visible && ImGui::GetIO().WantCaptureKeyboard; }
+bool HudOverlay::wantsTextInput() const { return visible && ImGui::GetIO().WantTextInput; }
 
 void HudOverlay::beginFrame() {
     ImGui_ImplOpenGL3_NewFrame();
@@ -176,7 +177,8 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
         ImGui::SliderFloat("Live pos epsilon", &s.livePosEpsilon, 0.0f, 0.1f, "%.4f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Live rot epsilon (deg)", &s.liveRotEpsilon, 0.0f, 2.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
         ImGui::TextDisabled("RMB hold / Tab / Shift+~ : capture mouse   WASD QE : fly\n"
-                            "Scroll : speed   Shift : x4 boost   T / L / R : modes   F12 : screenshot");
+                            "Scroll : speed   Shift : x4 boost   T / L / R : modes\n"
+                            "+ / - : exposure   F12 : screenshot   Esc : quit");
     }
 
     // ---- Telemetry ---------------------------------------------------------------------------

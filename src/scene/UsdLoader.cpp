@@ -18,6 +18,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <map>
 #include <numeric>
+#include <thread>
 #include <unordered_map>
 
 namespace fs = std::filesystem;
@@ -72,32 +74,72 @@ uint64_t fnv1a(uint64_t h, const void* data, size_t bytes) {
 }
 
 // ---------------------------------------------------------------------------
+//  Load-time profiling: wall-clock time per phase, printed with the scene summary.
+// ---------------------------------------------------------------------------
+struct PhaseTimer {
+    using Clock = std::chrono::steady_clock;
+    std::vector<std::pair<std::string, double>> rows;
+    std::string       current;
+    Clock::time_point last = Clock::now();
+    void next(const std::string& name) {
+        const auto t = Clock::now();
+        if (!current.empty()) rows.emplace_back(current, std::chrono::duration<double>(t - last).count());
+        current = name;
+        last    = t;
+    }
+    void print() const {
+        double total = 0.0;
+        for (const auto& r : rows) total += r.second;
+        std::printf("  load time breakdown (%.1f s):\n", total);
+        for (const auto& r : rows)
+            std::printf("    %-34s %7.2f s  %5.1f%%\n", r.first.c_str(), r.second, total > 0 ? 100.0 * r.second / total : 0.0);
+    }
+};
+
+// ---------------------------------------------------------------------------
 //  Stage loading with composition
 // ---------------------------------------------------------------------------
-bool loadComposedStage(const std::string& path, tu::Stage& stage, tu::Layer& composedOut, std::string& warn,
-                       std::string& err) {
-    if (tu::IsUSDZ(path)) return tu::LoadUSDFromFile(path, &stage, &warn, &err);
+// Does any prim (or the stage) carry composition arcs that LoadUSDFromFile leaves unresolved?
+bool primHasArcs(const tu::Prim& prim) {
+    const auto& m = prim.metas();
+    auto nonEmpty = [](const auto& opt) { return opt.has_value() && !opt.value().second.empty(); };
+    if (nonEmpty(m.references) || nonEmpty(m.payload) || nonEmpty(m.inherits) || nonEmpty(m.specializes) ||
+        nonEmpty(m.variantSets))
+        return true;
+    for (const auto& child : prim.children())
+        if (primHasArcs(child)) return true;
+    return false;
+}
 
+bool stageHasCompositionArcs(const tu::Stage& stage) {
+    if (!stage.metas().subLayers.empty()) return true;
+    for (const auto& root : stage.root_prims())
+        if (primHasArcs(root)) return true;
+    return false;
+}
+
+bool loadComposedStage(const std::string& path, tu::Stage& stage, tu::Layer& composedOut, std::string& warn,
+                       std::string& err, PhaseTimer& timer) {
+    // Parse once as a stage.  This keeps prim types that TinyUSDZ's composition path
+    // cannot reconstruct (e.g. PointInstancer) and is all that's needed for files
+    // without composition arcs - the common case for Blender exports.
+    timer.next("parse USD");
+    if (!tu::LoadUSDFromFile(path, &stage, &warn, &err)) return false;
+    if (tu::IsUSDZ(path) || !stageHasCompositionArcs(stage)) return true;
+
+    // Composition needed: re-read as a layer and resolve the arcs.
+    timer.next("composition (re-parse as layer)");
     tu::Layer root;
-    if (!tu::LoadLayerFromFile(path, &root, &warn, &err)) {
-        err.clear();
-        return tu::LoadUSDFromFile(path, &stage, &warn, &err);
+    std::string lerr;
+    if (!tu::LoadLayerFromFile(path, &root, &warn, &lerr)) {
+        warn += "composition skipped (cannot read '" + path + "' as a layer): " + lerr + "\n";
+        return true;  // keep the uncomposed stage
     }
 
     const std::string baseDir = tu::io::GetBaseDir(path);
     tu::AssetResolutionResolver resolver;
     resolver.set_current_working_path(baseDir);
     resolver.set_search_paths({baseDir});
-
-    // Without composition arcs, load the stage directly: TinyUSDZ's composition
-    // path drops prim types it cannot reconstruct (e.g. PointInstancer subtrees).
-    const bool needsComposition = !tu::ExtractSublayerAssetPaths(root).empty() || root.check_unresolved_references() ||
-                                  root.check_unresolved_payload() || root.check_unresolved_inherits() ||
-                                  root.check_unresolved_variant();
-    if (!needsComposition) {
-        composedOut = root;
-        return tu::LoadUSDFromFile(path, &stage, &warn, &err);
-    }
 
     tu::Layer src = root;
     std::string cerr;
@@ -135,11 +177,14 @@ bool loadComposedStage(const std::string& path, tu::Stage& stage, tu::Layer& com
         if (!changed) break;
     }
 
-    if (!tu::LayerToStage(src, &stage, &warn, &err)) {
-        err.clear();
-        return tu::LoadUSDFromFile(path, &stage, &warn, &err);
+    tu::Stage composed;
+    std::string cerr2;
+    if (!tu::LayerToStage(src, &composed, &warn, &cerr2)) {
+        warn += "composition failed (" + cerr2 + ") - using the uncomposed stage\n";
+        return true;
     }
-    stage.metas() = root.metas();  // upAxis, metersPerUnit, ... live on the root layer
+    composed.metas() = root.metas();  // upAxis, metersPerUnit, ... live on the root layer
+    stage       = std::move(composed);
     composedOut = std::move(src);
     return true;
 }
@@ -521,11 +566,50 @@ struct TextureCache {
     std::map<std::pair<std::string, bool>, std::pair<int, int>> byKey;  // -> (image index, source channels)
 };
 
+using TextureKey = std::pair<std::string, bool>;  // (resolved file, sRGB)
+
+std::string resolveAssetPath(const std::string& asset, const std::string& baseDir);
+
+// Tydra texture loader callback that reads nothing (textures are decoded later with
+// OpenImageIO).  Tydra then records the unresolved asset path in TextureImage.
+bool skipTextureLoad(const tu::value::AssetPath&, const tu::AssetInfo&, const tu::AssetResolutionResolver&,
+                     ty::TextureImage*, std::vector<uint8_t>*, void*, std::string*, std::string*) {
+    return true;
+}
+
 class MaterialBuilder {
 public:
+    // planOnly: only record which textures are used (header query, nothing is loaded).
     MaterialBuilder(const ty::RenderScene& rs, Scene& scene, const UsdLoadOptions& opt, PinnedStaging& staging,
-                    std::string& warn)
-        : rs_(rs), scene_(scene), opt_(opt), staging_(staging), warn_(warn) {}
+                    std::string& warn, const std::string& baseDir, bool planOnly = false)
+        : rs_(rs), scene_(scene), opt_(opt), staging_(staging), warn_(warn), baseDir_(baseDir), planOnly_(planOnly) {}
+
+    void setCaps(int textureCap, int previewCap) {
+        textureCap_ = textureCap;
+        previewCap_ = previewCap;
+    }
+    const std::map<TextureKey, TextureInfo>& plannedTextures() const { return plan_; }
+
+    // Register a texture decoded ahead of time (parallel preload): (scene image index, source channels).
+    void addPreloaded(const TextureKey& key, int imageIndex, int sourceChannels) {
+        cache_.byKey[key] = {imageIndex, sourceChannels};
+    }
+
+    // Resolve a Tydra asset path (unresolved when texture loading is skipped) against the
+    // USD file's directory; "" if the file does not exist.  Cached per asset string.
+    const std::string& resolveTexturePath(const std::string& asset) {
+        auto it = resolved_.find(asset);
+        if (it != resolved_.end()) return it->second;
+        std::string file;
+        if (!asset.empty()) {
+            if (fs::exists(fromUtf8(asset))) file = asset;
+            else {
+                const std::string r = resolveAssetPath(asset, baseDir_);
+                if (fs::exists(fromUtf8(r))) file = r;
+            }
+        }
+        return resolved_.emplace(asset, file).first->second;
+    }
 
     TextureSlot slot(int textureId, bool colorData, bool isNormal, bool scalar) {
         TextureSlot s;
@@ -533,9 +617,9 @@ public:
         const ty::UVTexture& t = rs_.textures[size_t(textureId)];
         if (t.texture_image_id < 0 || size_t(t.texture_image_id) >= rs_.images.size()) return s;
         const ty::TextureImage& ti = rs_.images[size_t(t.texture_image_id)];
-        std::string file = ti.asset_identifier;
-        if (file.empty() || !fs::exists(fromUtf8(file))) {
-            warn_ += "texture not found: '" + ti.asset_identifier + "' (" + t.abs_path + ")\n";
+        const std::string& file = resolveTexturePath(ti.asset_identifier);
+        if (file.empty()) {
+            if (!planOnly_) warn_ += "texture not found: '" + ti.asset_identifier + "' (" + t.abs_path + ")\n";
             return s;
         }
         const bool srgb = colorData && ti.usdColorSpace != ty::ColorSpace::Raw &&
@@ -629,19 +713,26 @@ public:
 private:
     int loadImage(const std::string& file, bool srgb, int& srcCh) {
         const auto key = std::make_pair(file, srgb);
+        if (planOnly_) {
+            if (!plan_.count(key)) {
+                TextureInfo info;
+                std::string err;
+                if (queryTextureInfo(file, srgb, info, err)) plan_[key] = info;
+            }
+            return -1;
+        }
         if (auto it = cache_.byKey.find(key); it != cache_.byKey.end()) {
             srcCh = it->second.second;
             return it->second.first;
         }
         std::string err;
-        auto img = loadTextureImage(file, srgb, opt_.previewMaxSize, staging_, srcCh, err);
+        auto img = loadTextureImage(file, srgb, textureCap_, previewCap_, staging_, srcCh, err);
         int index = -1;
         if (img) {
             index = int(scene_.images.size());
             scene_.stats.textureBytes += img->gpuBytes;
-            if (opt_.verbose)
-                std::printf("  [tex] %-60s %5dx%-5d %dch %2d-bit%s\n", toUtf8(fromUtf8(file).filename()).c_str(),
-                            img->width, img->height, img->gpuChannels, img->bitsPerChannel, srgb ? " sRGB" : "");
+            scene_.stats.previewBytes += size_t(img->previewWidth) * img->previewHeight * 4 * 4 / 3;
+            if (img->width != img->sourceWidth || img->height != img->sourceHeight) ++scene_.stats.texturesDownsized;
             scene_.images.push_back(std::move(img));
         } else {
             warn_ += err + "\n";
@@ -655,8 +746,162 @@ private:
     const UsdLoadOptions&  opt_;
     PinnedStaging&         staging_;
     std::string&           warn_;
+    std::string            baseDir_;
     TextureCache           cache_;
+    std::unordered_map<std::string, std::string> resolved_;
+    bool                   planOnly_   = false;
+    int                    textureCap_ = 0;     // 0 = full resolution
+    int                    previewCap_ = 1024;
+    std::map<TextureKey, TextureInfo> plan_;
 };
+
+// ---------------------------------------------------------------------------
+//  VRAM texture budget: choose the largest power-of-two resolution caps that keep
+//  the path-tracer textures and the GL previews inside a share of the GPU's VRAM.
+// ---------------------------------------------------------------------------
+struct TextureBudgetPlan {
+    size_t vramTotal = 0, vramFree = 0;
+    size_t budget = 0, previewBudget = 0;
+    size_t fullBytes = 0, cappedBytes = 0, previewBytes = 0;
+    int    textureCap = 0;   // 0 = full resolution
+    int    previewCap = 1024;
+    bool   forced = false;
+};
+
+TextureBudgetPlan planTextureBudget(const std::map<TextureKey, TextureInfo>& textures, const UsdLoadOptions& opt) {
+    TextureBudgetPlan plan;
+    cudaMemGetInfo(&plan.vramFree, &plan.vramTotal);
+    constexpr size_t kMB = size_t(1) << 20;
+    if (opt.textureBudgetMB > 0) {
+        plan.budget = opt.textureBudgetMB * kMB;
+    } else {
+        // Share of total VRAM, but never more than what is free minus room for geometry,
+        // BVHs, frame buffers and the denoiser.
+        const size_t share   = size_t(double(plan.vramTotal) * UsdLoadOptions::kTextureVramShare);
+        const size_t reserve = size_t(2048) * kMB;
+        const size_t freeCap = plan.vramFree > reserve ? plan.vramFree - reserve : plan.vramFree / 2;
+        plan.budget = std::max(std::min(share, freeCap), size_t(256) * kMB);
+    }
+    plan.previewBudget = std::max(size_t(double(plan.vramTotal) * UsdLoadOptions::kPreviewVramShare), size_t(64) * kMB);
+
+    auto bytesAtCap = [&](int cap) {
+        size_t total = 0;
+        for (const auto& kv : textures) {
+            int w = 0, h = 0;
+            downscaledSize(kv.second.width, kv.second.height, cap, w, h);
+            total += kv.second.bytesAt(w, h);
+        }
+        return total;
+    };
+    plan.fullBytes = bytesAtCap(0);
+    if (opt.maxTextureSize > 0) {
+        plan.forced     = true;
+        plan.textureCap = opt.maxTextureSize;
+    } else {
+        static const int kCaps[] = {0, 16384, 8192, 4096, 2048, 1024, 512, 256, 128};
+        plan.textureCap = 128;
+        for (int cap : kCaps) {
+            if (bytesAtCap(cap) <= plan.budget) {
+                plan.textureCap = cap;
+                break;
+            }
+        }
+    }
+    plan.cappedBytes = bytesAtCap(plan.textureCap);
+
+    // GL previews are built from the (already capped) path-tracer textures.
+    auto previewBytesAt = [&](int pcap) {
+        size_t total = 0;
+        for (const auto& kv : textures) {
+            int w = 0, h = 0, pw = 0, ph = 0;
+            downscaledSize(kv.second.width, kv.second.height, plan.textureCap, w, h);
+            previewSize(w, h, pcap, pw, ph);
+            total += size_t(pw) * ph * 4 * 4 / 3;  // RGBA8 + mip chain
+        }
+        return total;
+    };
+    plan.previewCap = 64;
+    for (int pcap : {1024, 512, 256, 128, 64}) {
+        if (pcap > opt.previewMaxSize) continue;
+        if (previewBytesAt(pcap) <= plan.previewBudget) {
+            plan.previewCap = pcap;
+            break;
+        }
+    }
+    plan.previewBytes = previewBytesAt(plan.previewCap);
+    return plan;
+}
+
+// ---------------------------------------------------------------------------
+//  Parallel texture decode: OpenImageIO decode + downscale + preview + CUDA upload,
+//  one texture per task.  OIIO ImageInputs and the CUDA runtime are thread safe.
+// ---------------------------------------------------------------------------
+struct DecodedTexture {
+    std::unique_ptr<GpuImage> image;
+    int                       sourceChannels = 4;
+    std::string               error;
+};
+
+// Up to 8 threads: decoding is CPU bound, and each thread holds one full-resolution
+// image in its scratch buffer (up to ~128 MB for a 16-bit 4K RGBA texture).
+unsigned textureDecodeThreads(size_t count) {
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    return unsigned(std::max<size_t>(1, std::min<size_t>({size_t(hw), size_t(8), count})));
+}
+
+std::vector<DecodedTexture> decodeTexturesParallel(const std::vector<TextureKey>& keys, int textureCap,
+                                                   int previewCap, unsigned threads) {
+    std::vector<DecodedTexture> results(keys.size());
+    int device = 0;
+    cudaGetDevice(&device);
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        cudaSetDevice(device);  // the CUDA device is per host thread
+        PinnedStaging scratch(/*pinned*/ false);
+        for (size_t i = next.fetch_add(1); i < keys.size(); i = next.fetch_add(1)) {
+            DecodedTexture& r = results[i];
+            try {
+                r.image = loadTextureImage(keys[i].first, keys[i].second, textureCap, previewCap, scratch,
+                                           r.sourceChannels, r.error);
+            } catch (const std::exception& e) {
+                r.image.reset();
+                r.error = std::string("texture '") + keys[i].first + "': " + e.what();
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(worker);
+    worker();  // the calling thread works too
+    for (auto& th : pool) th.join();
+    return results;
+}
+
+// Collapse repeated warning lines (Tydra can emit millions of identical ones).
+void printWarningSummary(const std::string& warn) {
+    std::vector<std::string> order;
+    std::unordered_map<std::string, size_t> counts;
+    size_t start = 0;
+    while (start < warn.size()) {
+        size_t end = warn.find('\n', start);
+        if (end == std::string::npos) end = warn.size();
+        std::string line = warn.substr(start, end - start);
+        start = end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.empty()) continue;
+        if (counts[line]++ == 0) order.push_back(line);
+    }
+    if (order.empty()) return;
+    constexpr size_t kMaxDistinct = 25;
+    size_t total = 0;
+    for (const auto& kv : counts) total += kv.second;
+    std::printf("USD warnings (%zu total, %zu distinct):\n", total, order.size());
+    for (size_t i = 0; i < order.size() && i < kMaxDistinct; ++i) {
+        const size_t n = counts[order[i]];
+        if (n > 1) std::printf("  [x%zu] %s\n", n, order[i].c_str());
+        else std::printf("  %s\n", order[i].c_str());
+    }
+    if (order.size() > kMaxDistinct) std::printf("  ... and %zu more distinct warnings\n", order.size() - kMaxDistinct);
+}
 
 std::string resolveAssetPath(const std::string& asset, const std::string& baseDir) {
     if (asset.empty()) return {};
@@ -714,13 +959,15 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     // ---- 1. Stage + composition ------------------------------------------------
     tu::Stage stage;
     tu::Layer composedLayer;
-    if (!loadComposedStage(path, stage, composedLayer, warn, err)) {
+    PhaseTimer timer;
+    if (!loadComposedStage(path, stage, composedLayer, warn, err, timer)) {
         err = "TinyUSDZ failed to load '" + path + "':\n" + err;
         return false;
     }
     const std::string baseDir = tu::io::GetBaseDir(path);
 
     // ---- 2. Tydra render scene (triangulated, single-indexed meshes) -------------
+    timer.next("Tydra RenderScene conversion");
     ty::RenderScene rs;
     {
         ty::RenderSceneConverterEnv cenv(stage);
@@ -728,7 +975,12 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
         cenv.mesh_config.build_vertex_indices           = true;
         cenv.mesh_config.compute_normals                = true;
         cenv.mesh_config.compute_tangents_and_binormals = false;
-        cenv.scene_config.load_texture_assets           = false;  // OpenImageIO decodes textures
+        // OpenImageIO decodes the textures later.  With load_texture_assets = false Tydra
+        // would still read every texture file into memory (RawAssetRead) only for us to
+        // discard it, so instead install a loader callback that touches nothing.
+        cenv.scene_config.load_texture_assets                   = true;
+        cenv.material_config.texture_image_loader_function      = &skipTextureLoad;
+        cenv.material_config.texture_image_loader_function_userdata = nullptr;
         cenv.material_config.preserve_texel_bitdepth    = true;
         cenv.material_config.allow_texture_load_failure = true;
         cenv.material_config.allow_missing_asset        = true;
@@ -749,7 +1001,68 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
 
     // ---- 3. Materials + textures ----------------------------------------------------
     PinnedStaging staging;
-    MaterialBuilder mb(rs, scene, opt, staging, warn);
+    TextureBudgetPlan budget;
+    std::map<TextureKey, TextureInfo> plannedTextures;
+    {
+        // Pass 1: find every texture the materials use and read just the image headers.
+        timer.next("texture plan (image headers)");
+        MaterialBuilder planner(rs, scene, opt, staging, warn, baseDir, /*planOnly*/ true);
+        for (const auto& m : rs.materials) planner.build(m);
+        plannedTextures = planner.plannedTextures();
+        budget = planTextureBudget(plannedTextures, opt);
+        if (opt.verbose) {
+            constexpr double GB = 1024.0 * 1024.0 * 1024.0;
+            std::printf("Texture budget: %.1f GB VRAM total (%.1f GB free)%s\n", budget.vramTotal / GB,
+                        budget.vramFree / GB, opt.textureBudgetMB ? " - budget set on the command line" : "");
+            std::printf("  path tracer: %zu textures, %.2f GB at full resolution, budget %.2f GB -> %s (%.2f GB)\n",
+                        planner.plannedTextures().size(), budget.fullBytes / GB, budget.budget / GB,
+                        budget.textureCap == 0 ? std::string("full resolution").c_str()
+                                               : (std::string("max ") + std::to_string(budget.textureCap) + " px" +
+                                                  (budget.forced ? " (forced)" : "")).c_str(),
+                        budget.cappedBytes / GB);
+            std::printf("  rasterizer : previews max %d px (%.2f GB, budget %.2f GB)\n", budget.previewCap,
+                        budget.previewBytes / GB, budget.previewBudget / GB);
+        }
+        scene.stats.textureCap = budget.textureCap;
+        scene.stats.previewCap = budget.previewCap;
+        scene.stats.textureBytesFullRes = budget.fullBytes;
+    }
+    // Pass 2: decode + upload all planned textures in parallel at the planned resolution.
+    MaterialBuilder mb(rs, scene, opt, staging, warn, baseDir);
+    mb.setCaps(budget.textureCap, budget.previewCap);
+    {
+        std::vector<TextureKey> keys;
+        keys.reserve(plannedTextures.size());
+        for (const auto& kv : plannedTextures) keys.push_back(kv.first);
+        // Largest first, so the long decodes don't end up last on one thread.
+        std::sort(keys.begin(), keys.end(), [&](const TextureKey& a, const TextureKey& b) {
+            const TextureInfo& ia = plannedTextures.at(a);
+            const TextureInfo& ib = plannedTextures.at(b);
+            return ia.bytesAt(ia.width, ia.height) > ib.bytesAt(ib.width, ib.height);
+        });
+        const unsigned threads = textureDecodeThreads(keys.size());
+        timer.next("texture decode/upload (" + std::to_string(threads) + " threads)");
+        auto decoded = decodeTexturesParallel(keys, budget.textureCap, budget.previewCap, threads);
+        // Keep the scene's image order deterministic (sorted by file), independent of thread timing.
+        std::vector<size_t> order(keys.size());
+        std::iota(order.begin(), order.end(), size_t(0));
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
+        for (size_t i : order) {
+            DecodedTexture& d = decoded[i];
+            if (!d.image) {
+                warn += d.error + "\n";
+                continue;
+            }
+            const int index = int(scene.images.size());
+            scene.stats.textureBytes += d.image->gpuBytes;
+            scene.stats.previewBytes += size_t(d.image->previewWidth) * d.image->previewHeight * 4 * 4 / 3;
+            if (d.image->width != d.image->sourceWidth || d.image->height != d.image->sourceHeight)
+                ++scene.stats.texturesDownsized;
+            scene.images.push_back(std::move(d.image));
+            mb.addPreloaded(keys[i], index, d.sourceChannels);
+        }
+    }
+    timer.next("materials");
     std::vector<uint32_t> materialRemap(rs.materials.size());
     for (size_t i = 0; i < rs.materials.size(); ++i) {
         materialRemap[i] = uint32_t(scene.materials.size());
@@ -765,6 +1078,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 4. Lights, cameras and point instancers from the Xform hierarchy -------
+    timer.next("xform hierarchy / lights");
     StageInfo info;
     {
         ty::XformNode root;
@@ -773,6 +1087,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 5. Meshes (de-duplicated by content => shared BLAS) ---------------------
+    timer.next("mesh extraction + de-dup");
     std::vector<int> tydraToMesh(rs.meshes.size(), -1);
     std::unordered_multimap<uint64_t, uint32_t> byHash;
     for (size_t i = 0; i < rs.meshes.size(); ++i) {
@@ -840,6 +1155,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 6. Camera --------------------------------------------------------------------
+    timer.next("camera");
     if (info.camera.found) {
         const CameraInfo& c = info.camera;
         const glm::mat4 w = C * c.world;
@@ -866,6 +1182,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 7. Lights -----------------------------------------------------------------------
+    timer.next("environment (EXR + CDF)");
     for (DistantLight L : info.distant) {
         L.direction = glm::normalize(C3 * L.direction);
         scene.distantLights.push_back(L);
@@ -898,6 +1215,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 8. Statistics ------------------------------------------------------------------
+    timer.next("statistics");
     scene.computeBounds();
     for (const auto& m : scene.meshes) scene.stats.uniqueTriangles += m.triangleCount();
     for (const auto& inst : scene.instances) {
@@ -906,10 +1224,11 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
         for (uint32_t t = 0; t < m.triangleCount(); ++t)
             if (scene.materials[m.triMaterial[t]].isEmissive()) ++scene.stats.emissiveTriangles;
     }
+    timer.next("");
     scene.stats.loadSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     if (opt.verbose) {
-        if (!warn.empty()) std::printf("USD warnings:\n%s", warn.c_str());
+        printWarningSummary(warn);
         std::printf("Scene '%s'\n", path.c_str());
         std::printf("  upAxis %s%s, metersPerUnit %.4g\n", scene.convertedFromZUp ? "Z" : "Y",
                     scene.convertedFromZUp ? " (converted to Y-up)" : "", scene.metersPerUnit);
@@ -917,12 +1236,19 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
                     scene.stats.meshPrimsInUsd, scene.meshes.size(), scene.instances.size());
         std::printf("  %zu unique / %zu instanced triangles, %zu emissive\n", scene.stats.uniqueTriangles,
                     scene.stats.instancedTriangles, scene.stats.emissiveTriangles);
-        std::printf("  %zu materials, %zu textures (%.1f MB VRAM)\n", scene.materials.size(), scene.images.size(),
-                    double(scene.stats.textureBytes) / (1024.0 * 1024.0));
+        std::printf("  %zu materials, %zu textures (%.1f MB VRAM path tracer, ~%.1f MB raster previews)\n",
+                    scene.materials.size(), scene.images.size(), double(scene.stats.textureBytes) / (1024.0 * 1024.0),
+                    double(scene.stats.previewBytes) / (1024.0 * 1024.0));
+        if (scene.stats.texturesDownsized > 0)
+            std::printf("  %zu of %zu textures downsized to fit the VRAM budget (max %d px)\n",
+                        scene.stats.texturesDownsized, scene.images.size(), scene.stats.textureCap);
+        else
+            std::printf("  all textures loaded at full resolution\n");
         std::printf("  environment: %s (%dx%d)%s\n", scene.env.path.c_str(), scene.env.image ? scene.env.image->width : 0,
                     scene.env.image ? scene.env.image->height : 0, info.dome.found ? "" : "  [no UsdLuxDomeLight]");
         std::printf("  distant lights: %zu, camera: %s\n", scene.distantLights.size(), scene.camera.valid ? "from USD" : "auto");
         std::printf("  loaded in %.2f s\n", scene.stats.loadSeconds);
+        timer.print();
     }
     return true;
 }

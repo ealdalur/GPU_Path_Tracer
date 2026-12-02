@@ -4,7 +4,7 @@ An interactive OpenUSD viewer for NVIDIA Blackwell GPUs. It combines a fast **Op
 
 | Mode | Key | What it does |
 |---|---|---|
-| 1 – OpenGL Raster *(default)* | `R` / `Esc` | PBR-lite shading, hemisphere ambient, one sun with 5×5 PCF shadow map. Runs at monitor refresh. |
+| 1 – OpenGL Raster *(default)* | `R` | PBR-lite shading, hemisphere ambient, one sun with 5×5 PCF shadow map. Runs at monitor refresh. |
 | 2 – Progressive Path Trace | `T` | Freezes the camera and accumulates `batch_spp` samples per batch up to `max_spp`. Denoises every `denoise_spp` samples and again at the end. **Any WASD/QE key or captured mouse motion returns to Mode 1 immediately.** |
 | 3 – Live Path Trace | `L` | 1–4 spp per frame, denoised every frame. Accumulation resets when the camera moves more than the thresholds and continues while you hold still. |
 
@@ -99,6 +99,8 @@ GPU_Path_Tracer.exe path\to\house_scene.usdc
 | `--spp <n>` / `--batch <n>` / `--bounces <n>` | `max_spp` / `batch_spp` / max bounce depth |
 | `--exposure <ev>` | Exposure in EV (default +3) |
 | `--screenshot <file.png>` `--exit` | Save a PNG when converged (pt/live) or after 5 frames (raster), then quit (batch rendering) |
+| `--texture-budget-mb <n>` | Path-tracer texture VRAM budget (default: 45% of the GPU's VRAM, see §6) |
+| `--max-texture-size <n>` | Force the max texture resolution in px instead of choosing it from the budget |
 | `--no-vsync`, `--hide-hud`, `--no-glass-by-name` | |
 
 Example offline render:
@@ -113,12 +115,14 @@ Set `GPT_USD_DEBUG=1` to print the prim tree, light parameters and so on while l
 
 | Input | Action |
 |---|---|
-| **RMB hold**, **Tab** or **Shift + ~** | Capture the mouse for fly-look (`Esc` releases) |
+| **RMB hold**, **Tab** or **Shift + ~** | Capture the mouse for fly-look (release the button, or press Tab / Shift + ~ again) |
 | `W`/`S`, `A`/`D`, `Q`/`E` | Forward/back along the view, strafe, world down/up |
 | Mouse wheel / `Shift` | Fly-speed multiplier / ×4 boost |
 | `T`, `L`, `R` | Progressive, Live (toggle), Raster |
 | `F1` / `H` | Toggle the HUD |
+| `+` / `-` (main row or keypad) | Exposure ±0.25 EV per press, repeats while held (tone mapping only, no re-trace) |
 | `F12` | Screenshot (`screenshot_<time>.png`) |
+| `Esc` | Quit |
 
 The HUD exposes `max_spp` (16–16384), `batch_spp` (1–256), `denoise_spp` (16–1024) with **Denoise Now** and **Show Denoised vs. Raw**, exposure (−10…+10 EV, applied in the tone-map kernel without re-tracing), ACES / AgX / linear tone mapping, max bounces (2–16), firefly clamp, the Live-mode position and rotation thresholds, dome intensity and rotation, and a launch-time budget. Telemetry shows a VRAM bar plus an ImPlot graph of Mrays/s and frame/batch time.
 
@@ -129,11 +133,49 @@ The HUD exposes `max_spp` (16–16384), `batch_spp` (1–256), `denoise_spp` (16
 * duplicated meshes and a PointInstancer
 * a USD camera and a dome light whose 32-bit `sky.exr` contains a ~10⁴-radiance solar disc
 
+The generated files are not in the repository (`/assets/` is git-ignored; `sky.exr` alone is ~25 MB), so on a fresh clone you create them once.
+
+**1. Install Python 3** (64-bit, 3.10 or newer; tested with 3.14). Get it from [python.org](https://www.python.org/downloads/windows/) or with `winget install Python.Python.3.13`. Check it from a new terminal:
+
 ```bat
-python -m pip install usd-core numpy
-python tools\make_test_scene.py
+python --version
+```
+
+**2. Create a virtual environment in the repo and install the two packages.** `usd-core` is Pixar's official OpenUSD Python package; it writes and validates the `.usdc`. `numpy` generates the textures. The `.venv` folder is git-ignored.
+
+```bat
+cd path\to\GPU_Path_Tracer
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install usd-core numpy
+```
+
+Calling `.venv\Scripts\python.exe` directly avoids having to activate the environment, which in PowerShell can be blocked by the execution policy.
+
+**3. Generate the scene.**
+
+```bat
+.venv\Scripts\python.exe tools\make_test_scene.py
+```
+
+It takes a few seconds and creates:
+
+```
+assets/test_house/house.usdc          binary USD (what the app loads)
+assets/test_house/house.usda          the same stage as readable text
+assets/test_house/textures/sky.exr    32-bit float HDR sky with a bright sun
+assets/test_house/textures/*.png      floor albedo / roughness, fence opacity
+```
+
+Re-running it overwrites these files. To write them elsewhere, pass a folder: `tools\make_test_scene.py D:\scenes\test_house`.
+
+**4. Run it** after building (§3):
+
+```bat
 build\release\bin\GPU_Path_Tracer.exe assets\test_house\house.usdc
 ```
+
+In VS Code, **F5** launches the same scene (see `.vscode/launch.json`).
 
 ## 5. Exporting from Blender
 
@@ -166,7 +208,26 @@ src/ui/HudOverlay.*              Dear ImGui + ImPlot HUD
 
 **Scene and instancing.** Meshes are de-duplicated by content hash plus an exact comparison. Identical geometry therefore becomes a single compacted BLAS (`ALLOW_COMPACTION` + `optixAccelCompact`, built in batches) referenced by many TLAS instances. This covers USD instanceable prims, Blender linked duplicates and PointInstancer prototypes. Per-triangle material indices preserve GeomSubset bindings. One hit record per ray type is enough because shading data lives in `LaunchParams`. All-opaque meshes use `OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT`.
 
-**Textures.** 8-bit colour textures are uploaded as `uchar4` with `sRGB = 1`, so the hardware does the decode. 16-bit colour is linearised on the CPU, because the texture unit only decodes 8-bit sRGB. Data maps stay 1, 2 or 4 channels to save VRAM, and the HDR dome is `float4`. The rasterizer uses ≤1024 px mip-mapped copies.
+**Textures.** 8-bit colour textures are uploaded as `uchar4` with `sRGB = 1`, so the hardware does the decode. 16-bit colour is linearised on the CPU, because the texture unit only decodes 8-bit sRGB. Data maps stay 1, 2 or 4 channels to save VRAM, and the HDR dome is `float4`.
+
+**VRAM texture budget.** Before loading any pixels, the loader reads the headers of every texture the scene uses and plans their resolution from the GPU's **total VRAM**:
+* Path-tracer textures get 45% of VRAM. It is capped at free VRAM minus 2 GB, leaving room for geometry, BVHs, frame buffers and the denoiser.
+* The rasterizer's mip-mapped copies get 6%.
+* For each, it picks the largest power-of-two resolution cap (full, 16384 … 128 px) that fits. Only textures above the cap are shrunk, with 2×2 box steps; 8-bit sRGB colour is averaged in linear light.
+
+An 8 GB GPU therefore downscales more than a 16 GB one. The decision is printed while loading, for example:
+
+```
+Texture budget: 7.9 GB VRAM total (6.9 GB free)
+  path tracer: 478 textures, 6.37 GB at full resolution, budget 3.57 GB -> max 1024 px (2.01 GB)
+  rasterizer : previews max 256 px (0.14 GB, budget 0.48 GB)
+```
+
+The scene summary then reports how many textures were downsized: `<n> of <total> textures downsized to fit the VRAM budget (max <cap> px)`, or `all textures loaded at full resolution`.
+
+Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR is always kept at full resolution.
+
+**Warnings.** Repeated USD/Tydra warnings are collapsed into one line each with a count; at most 25 distinct warnings are printed.
 
 **Light transport.**
 * *Next-event estimation:* the dome is importance-sampled through a luminance·sinθ 2D CDF built on the GPU, so shadow rays concentrate on the solar disc. Distant lights (cone sampling) and emissive triangles (chosen by a power CDF) are also sampled.
