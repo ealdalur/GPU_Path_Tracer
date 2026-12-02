@@ -18,6 +18,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -56,6 +57,90 @@ std::string toUtf8(const fs::path& p) {
 std::string toLower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     return s;
+}
+
+// Split a name into lower-case words at non-alphanumerics, camelCase and letter/digit
+// boundaries: "Neighbor_WinGlass" -> {neighbor, win, glass}; "WineGlass" -> {wine, glass}.
+std::vector<std::string> nameWords(const std::string& name) {
+    std::vector<std::string> words;
+    std::string cur;
+    auto flush = [&] {
+        if (!cur.empty()) words.push_back(toLower(cur));
+        cur.clear();
+    };
+    for (size_t i = 0; i < name.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        if (!std::isalnum(c)) { flush(); continue; }
+        if (!cur.empty()) {
+            const unsigned char p = static_cast<unsigned char>(cur.back());
+            const bool camel   = std::islower(p) && std::isupper(c);
+            const bool digitIn = std::isdigit(p) != std::isdigit(c);
+            if (camel || digitIn) flush();
+        }
+        cur.push_back(char(c));
+    }
+    flush();
+    return words;
+}
+
+// Thickness of a set of points relative to its size: sqrt(smallest / largest eigenvalue
+// of their covariance) (rotation invariant).  A flat sheet of thickness t and width w
+// gives ~t/w; a sphere gives 1.
+float thicknessRatio(const std::vector<glm::vec3>& points) {
+    const size_t n = points.size();
+    if (n < 4) return 0.0f;
+    glm::dvec3 mean(0.0);
+    for (const auto& p : points) mean += glm::dvec3(p);
+    mean /= double(n);
+    double a00 = 0, a01 = 0, a02 = 0, a11 = 0, a12 = 0, a22 = 0;
+    for (const auto& p : points) {
+        const glm::dvec3 d = glm::dvec3(p) - mean;
+        a00 += d.x * d.x; a01 += d.x * d.y; a02 += d.x * d.z;
+        a11 += d.y * d.y; a12 += d.y * d.z; a22 += d.z * d.z;
+    }
+    // Eigenvalues of the symmetric 3x3 matrix (Smith's trigonometric method).
+    const double p1 = a01 * a01 + a02 * a02 + a12 * a12;
+    const double q  = (a00 + a11 + a22) / 3.0;
+    const double p2 = (a00 - q) * (a00 - q) + (a11 - q) * (a11 - q) + (a22 - q) * (a22 - q) + 2.0 * p1;
+    if (p2 <= 1e-30) return 1.0f;  // isotropic
+    const double p  = std::sqrt(p2 / 6.0);
+    const double b00 = (a00 - q) / p, b11 = (a11 - q) / p, b22 = (a22 - q) / p;
+    const double b01 = a01 / p, b02 = a02 / p, b12 = a12 / p;
+    const double detB = b00 * (b11 * b22 - b12 * b12) - b01 * (b01 * b22 - b12 * b02) + b02 * (b01 * b12 - b11 * b02);
+    const double r   = std::clamp(detB / 2.0, -1.0, 1.0);
+    const double phi = std::acos(r) / 3.0;
+    const double eMax = q + 2.0 * p * std::cos(phi);
+    const double eMin = q + 2.0 * p * std::cos(phi + 2.0 * 3.14159265358979323846 / 3.0);
+    if (eMax <= 0.0) return 0.0f;
+    return float(std::sqrt(std::max(eMin, 0.0) / eMax));
+}
+
+// Glass pieces thinner than this (relative to their width) are treated as glass sheets.
+constexpr float kFlatGlassRatio = 0.04f;
+
+// Re-order a mesh's triangles so each material is one contiguous range, and rebuild
+// the sub-mesh list (needed after per-triangle material changes).
+void sortTrianglesByMaterial(Mesh& m) {
+    const uint32_t n = m.triangleCount();
+    std::vector<uint32_t> order(n);
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return m.triMaterial[a] < m.triMaterial[b]; });
+    std::vector<uint32_t> idx(m.indices.size()), mat(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t t = order[i];
+        idx[i * 3 + 0] = m.indices[t * 3 + 0];
+        idx[i * 3 + 1] = m.indices[t * 3 + 1];
+        idx[i * 3 + 2] = m.indices[t * 3 + 2];
+        mat[i]         = m.triMaterial[t];
+    }
+    m.indices     = std::move(idx);
+    m.triMaterial = std::move(mat);
+    m.subMeshes.clear();
+    for (uint32_t i = 0; i < n; ++i) {
+        if (m.subMeshes.empty() || m.subMeshes.back().material != m.triMaterial[i])
+            m.subMeshes.push_back({i * 3, 0u, m.triMaterial[i]});
+        m.subMeshes.back().indexCount += 3;
+    }
 }
 
 bool startsWithPath(const std::string& path, const std::string& prefix) {
@@ -688,10 +773,15 @@ public:
         if (m.baseColorTex.valid()) m.baseColor = glm::vec3(1.0f);  // texture overrides the fallback value
         if (m.emissiveTex.valid() && m.emissive == glm::vec3(0.0f)) m.emissive = glm::vec3(1.0f);
 
-        // Opacity interpretation:
-        //   threshold > 0 or opacity texture   -> alpha cut-out (leaves, fences, decals)
-        //   constant opacity < 1               -> thin-walled glass with transmission = 1 - opacity
-        //   material named *glass* / *glazing* -> thin-walled glass (Blender does not export transmission)
+        // Opacity / glass interpretation (UsdPreviewSurface has no transmission input and
+        // Blender does not export one):
+        //   threshold > 0 or opacity texture        -> alpha cut-out (leaves, fences, decals)
+        //   constant opacity < 1                    -> thin glass, transmission = 1 - opacity
+        //                                              (bulbs, water surfaces, plastic sheets)
+        //   name word window/win/windshield/...      -> thin glass (sunlight must pass windows)
+        //   name word glass/crystal                  -> glass whose kind is decided per mesh by
+        //                                              shape: flat sheets stay thin, objects with
+        //                                              volume become solid, refracting glass
         if (m.opacityThreshold > 0.0f || m.opacityTex.valid()) {
             m.alphaCutout = true;
             if (m.opacityThreshold <= 0.0f) m.opacityThreshold = 0.5f;
@@ -700,11 +790,20 @@ public:
             m.transmission = std::clamp(1.0f - m.opacity, 0.0f, 1.0f);
         }
         if (opt_.glassByName && !m.alphaCutout) {
-            const std::string n = toLower(m.name + " " + m.path);
-            if (n.find("glass") != std::string::npos || n.find("glazing") != std::string::npos) {
+            const std::vector<std::string> words = nameWords(m.name);
+            auto has = [&](std::initializer_list<const char*> keys) {
+                for (const auto& w : words)
+                    for (const char* k : keys)
+                        if (w == k) return true;
+                return false;
+            };
+            const bool windowLike = has({"window", "windows", "win", "windshield", "windscreen", "glazing"});
+            const bool glassLike  = has({"glass", "crystal"});
+            if (windowLike || glassLike) {
                 m.thinGlass    = true;
-                m.transmission = std::max(m.transmission, 1.0f);
+                m.transmission = 1.0f;
                 m.metallic     = 0.0f;
+                m.solidGlassCandidate = glassLike && !windowLike;
             }
         }
         return m;
@@ -1105,6 +1204,95 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
         tydraToMesh[i] = found;
     }
 
+    // ---- 5b. Glass: thin sheets vs. solid objects -------------------------------------
+    // Glass-named materials start out thin.  Each separate piece of glass in a mesh (a
+    // connected set of triangles, welded by position so UV/normal seams don't split it) is
+    // judged by its own shape: pieces with volume (wine glasses, bottles, spheres, lenses)
+    // get a solid-glass copy of the material; flat sheets (panes, shower panels, shelves)
+    // stay thin so light keeps passing through them.  Judging pieces rather than whole
+    // meshes keeps e.g. an L-shaped shower enclosure (two flat panels) thin.
+    {
+        std::vector<int> solidVariant(scene.materials.size(), -1);
+        auto solidOf = [&](uint32_t mat) -> uint32_t {
+            int& v = solidVariant[mat];
+            if (v < 0) {
+                Material solidMat            = scene.materials[mat];
+                solidMat.name               += " (solid)";
+                solidMat.thinGlass           = false;
+                solidMat.solidGlass          = true;
+                solidMat.solidGlassCandidate = false;
+                v = int(scene.materials.size());
+                scene.materials.push_back(solidMat);
+                solidVariant.push_back(-1);
+            }
+            return uint32_t(v);
+        };
+        static const bool debug = std::getenv("GPT_USD_DEBUG") != nullptr;
+        for (Mesh& mesh : scene.meshes) {
+            const uint32_t numTris = mesh.triangleCount();
+            auto isCandidate = [&](uint32_t t) { return scene.materials[mesh.triMaterial[t]].solidGlassCandidate; };
+            bool hasCandidate = false;
+            for (const SubMesh& sm : mesh.subMeshes) hasCandidate |= scene.materials[sm.material].solidGlassCandidate;
+            if (!hasCandidate) continue;
+
+            // Weld vertices by exact position, then union-find over candidate triangles.
+            std::vector<uint32_t> weld(mesh.positions.size());
+            std::vector<glm::vec3> welded;
+            {
+                std::map<std::array<float, 3>, uint32_t> ids;
+                for (size_t v = 0; v < mesh.positions.size(); ++v) {
+                    const glm::vec3& p = mesh.positions[v];
+                    auto [it, added] = ids.emplace(std::array<float, 3>{p.x, p.y, p.z}, uint32_t(welded.size()));
+                    if (added) welded.push_back(p);
+                    weld[v] = it->second;
+                }
+            }
+            std::vector<uint32_t> parent(welded.size());
+            std::iota(parent.begin(), parent.end(), 0u);
+            auto find = [&](uint32_t a) {
+                while (parent[a] != a) a = parent[a] = parent[parent[a]];
+                return a;
+            };
+            auto unite = [&](uint32_t a, uint32_t b) { parent[find(a)] = find(b); };
+            for (uint32_t t = 0; t < numTris; ++t) {
+                if (!isCandidate(t)) continue;
+                const uint32_t a = weld[mesh.indices[t * 3]], b = weld[mesh.indices[t * 3 + 1]], c = weld[mesh.indices[t * 3 + 2]];
+                unite(a, b);
+                unite(a, c);
+            }
+            std::map<uint32_t, std::vector<uint32_t>> pieces;  // root -> triangles
+            for (uint32_t t = 0; t < numTris; ++t)
+                if (isCandidate(t)) pieces[find(weld[mesh.indices[t * 3]])].push_back(t);
+
+            bool changed = false;
+            for (const auto& [root, tris] : pieces) {
+                std::vector<glm::vec3> pts;
+                std::vector<char> seen(welded.size(), 0);
+                for (uint32_t t : tris)
+                    for (int k = 0; k < 3; ++k) {
+                        const uint32_t w = weld[mesh.indices[t * 3 + k]];
+                        if (!seen[w]) { seen[w] = 1; pts.push_back(welded[w]); }
+                    }
+                const float ratio = thicknessRatio(pts);
+                bool solid = false;
+                if (opt.glassMode == GlassMode::Solid) solid = true;
+                else if (opt.glassMode == GlassMode::Auto) solid = ratio >= kFlatGlassRatio;
+                if (debug)
+                    std::printf("  [glass] %-40s thickness ratio %.3f -> %-5s (%zu tris, %s)\n",
+                                scene.materials[mesh.triMaterial[tris.front()]].name.c_str(), ratio,
+                                solid ? "solid" : "thin", tris.size(), mesh.name.c_str());
+                if (!solid) {
+                    ++scene.stats.thinGlassPieces;
+                    continue;
+                }
+                ++scene.stats.solidGlassPieces;
+                for (uint32_t t : tris) mesh.triMaterial[t] = solidOf(mesh.triMaterial[t]);
+                changed = true;
+            }
+            if (changed) sortTrianglesByMaterial(mesh);
+        }
+    }
+
     std::vector<MeshPlacement>               placements;
     std::vector<std::pair<int, glm::mat4>>   cameras;
     for (const auto& n : rs.nodes) collectMeshNodes(n, placements, cameras);
@@ -1244,6 +1432,10 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
                         scene.stats.texturesDownsized, scene.images.size(), scene.stats.textureCap);
         else
             std::printf("  all textures loaded at full resolution\n");
+        if (scene.stats.thinGlassPieces + scene.stats.solidGlassPieces > 0)
+            std::printf("  glass-named pieces: %zu solid (refracting), %zu thin (flat sheets)%s\n",
+                        scene.stats.solidGlassPieces, scene.stats.thinGlassPieces,
+                        opt.glassMode == GlassMode::Auto ? "" : (opt.glassMode == GlassMode::Solid ? " [--glass solid]" : " [--glass thin]"));
         std::printf("  environment: %s (%dx%d)%s\n", scene.env.path.c_str(), scene.env.image ? scene.env.image->width : 0,
                     scene.env.image ? scene.env.image->height : 0, info.dome.found ? "" : "  [no UsdLuxDomeLight]");
         std::printf("  distant lights: %zu, camera: %s\n", scene.distantLights.size(), scene.camera.valid ? "from USD" : "auto");

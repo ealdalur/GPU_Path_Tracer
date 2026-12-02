@@ -136,7 +136,9 @@ GPT_INLINE ShadingMaterial evalMaterial(const GpuMaterial& gm, float2 uv) {
     m.clearcoat = saturate(evalScalar(gm.clearcoatTex, gm.clearcoat, uv));
     m.ccAlpha   = fmaxf(gm.clearcoatRoughness * gm.clearcoatRoughness, kMinAlpha);
     m.opacity   = evalOpacity(gm, uv);
-    m.transmission = (gm.flags & MAT_THIN_GLASS) ? saturate(gm.transmission) : 0.0f;
+    m.transmission = (gm.flags & (MAT_THIN_GLASS | MAT_SOLID_GLASS)) ? saturate(gm.transmission) : 0.0f;
+    m.solidGlass   = (gm.flags & MAT_SOLID_GLASS) != 0;
+    m.eta          = m.ior;  // set per hit (entering / leaving) by the integrator
     m.emission  = evalEmission(gm, uv);
     return m;
 }
@@ -377,9 +379,12 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
     bool   prevDelta = true;        // camera rays behave like a delta event for MIS
     float  prevPdf   = 0.0f;
     float3 prevPos   = origin;
-    int    scatters  = 0;           // real scattering events (pass-through glass excluded)
+    int    scatters  = 0;           // non-delta scattering events (counted against maxBounces)
+    int    glassEvents = 0;         // delta glass reflections / refractions / pass-throughs
     bool   guideDone = false;
-    const int maxIterations = params.maxBounces * 2 + 4;
+    // Glass interactions get their own budget: a wine glass alone needs 6-8 interfaces.
+    constexpr int kMaxGlassEvents = 24;
+    const int maxIterations = params.maxBounces + kMaxGlassEvents + 2;
 
     for (int iter = 0; iter < maxIterations; ++iter) {
         const RadianceHit rh = traceRadiance(origin, dir);
@@ -400,14 +405,17 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
         const GpuMaterial& gm = params.materials[sh.material];
         const float3 wo = -dir;
 
-        // Two-sided shading: orient normals towards the viewer.
+        // Two-sided shading: orient normals towards the viewer.  For solid glass the side
+        // that was hit tells whether the ray enters (front face) or leaves the object.
         float3 Ng = sh.Ng;
         float3 Ns = sh.Ns;
-        if (dot(Ng, wo) < 0.0f) { Ng = -Ng; Ns = -Ns; }
+        const bool frontFace = dot(Ng, wo) >= 0.0f;
+        if (!frontFace) { Ng = -Ng; Ns = -Ns; }
         Ns = applyNormalMap(gm, sh, Ns);
         if (dot(Ns, wo) <= 1e-4f) Ns = Ng;
 
-        const ShadingMaterial m = evalMaterial(gm, sh.uv);
+        ShadingMaterial m = evalMaterial(gm, sh.uv);
+        if (m.solidGlass) m.eta = frontFace ? m.ior : 1.0f / m.ior;
 
         // Emission (with MIS against triangle-light NEE).
         if (!isBlack(m.emission)) {
@@ -468,11 +476,22 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
         if (!sampleBsdf(m, woL, uLobe, rng.next2D(), bs)) break;
         const float3 wiW = normalize(frame.toWorld(bs.wi));
 
+        if (bs.isDelta && ++glassEvents > kMaxGlassEvents) break;
+
         if (bs.passThrough) {
             // Null-scattering through thin glass: keep direction + MIS state so that
             // sunlight reaching the interior through windows is not double counted.
             beta *= bs.weight;
             origin = offsetRay(sh.P, -Ng);
+        } else if (bs.refracted) {
+            // Solid glass: continue on the other side of the interface.
+            if (dot(wiW, Ng) >= 0.0f) break;  // shading-normal inconsistency guard
+            beta *= bs.weight;
+            origin    = offsetRay(sh.P, -Ng);
+            dir       = wiW;
+            prevDelta = true;
+            prevPdf   = 0.0f;
+            prevPos   = sh.P;
         } else {
             if (dot(wiW, Ng) <= 0.0f) break;  // shading-normal light leak guard
             beta *= bs.weight;
@@ -481,7 +500,7 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
             prevDelta = bs.isDelta;
             prevPdf   = bs.pdf;
             prevPos   = sh.P;
-            ++scatters;
+            if (!bs.isDelta) ++scatters;  // glass mirror reflections use the glass budget
 
             // Russian roulette after a few real bounces.
             if (scatters >= 3) {

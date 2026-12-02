@@ -45,7 +45,7 @@ struct RenderSettings {
     float rasterAmbient    = 1.0f;
 
     // --- Navigation ---------------------------------------------------------
-    float moveSpeed        = 0.25f;  // scene units / s (scaled by scroll multiplier); set from scene size at load
+    float moveSpeed        = 2.4f;   // scene units / s (scaled by scroll multiplier); set at load from metersPerUnit
     float speedMultiplier  = 1.0f;
     float mouseSensitivity = 0.0022f;
     bool  vsync            = true;

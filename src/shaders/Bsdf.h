@@ -6,6 +6,8 @@
 //    - GGX clearcoat              (F0 = 0.04)
 //    - Thin-walled dielectric     (architectural glass: delta R/T, straight-through
 //                                  transmission so sunlight passes windows cleanly)
+//    - Solid dielectric           (glass objects: delta Fresnel reflection / Snell
+//                                  refraction, total internal reflection)
 //  All directions are in the local shading frame (z = shading normal).
 // ============================================================================
 #include "shaders/DeviceMath.h"
@@ -18,10 +20,12 @@ struct ShadingMaterial {
     float  metallic;
     float  alpha;        // GGX alpha = roughness^2 (clamped)
     float  ior;
-    float  transmission; // thin-glass weight in [0,1]
+    float  transmission; // glass weight in [0,1] (thin or solid)
     float  clearcoat;
     float  ccAlpha;
     float  opacity;
+    bool   solidGlass;   // glass lobe refracts (solid) instead of passing straight through (thin)
+    float  eta;          // solid glass: n_transmitted / n_incident for this hit (ior entering, 1/ior leaving)
 };
 
 struct BsdfSample {
@@ -30,6 +34,7 @@ struct BsdfSample {
     float  pdf;         // continuous pdf, 0 for delta events
     bool   isDelta;
     bool   passThrough; // straight-through thin-glass transmission (null-scattering event)
+    bool   refracted;   // solid-glass refraction: wi is on the opposite side of the surface
 };
 
 // ---- Fresnel ------------------------------------------------------------------
@@ -185,9 +190,35 @@ GPT_INLINE float3 evalBsdf(const ShadingMaterial& m, float3 wo, float3 wi, float
 GPT_INLINE bool sampleBsdf(const ShadingMaterial& m, float3 wo, float uLobe, float2 u, BsdfSample& s) {
     s.isDelta = false;
     s.passThrough = false;
+    s.refracted = false;
     if (wo.z <= 0.0f) return false;
 
     const LobeProbs lp = computeLobeProbs(m, wo.z);
+
+    if (uLobe < lp.glass && m.solidGlass) {
+        // Solid dielectric: Fresnel-weighted choice between mirror reflection and Snell
+        // refraction (eta = n_t / n_i).  fresnelDielectric() returns 1 beyond the critical
+        // angle, so total internal reflection falls out naturally.
+        const float wTrans = (1.0f - m.metallic) * m.transmission;
+        const float scale  = lp.coatAtten * wTrans / lp.glass;
+        const float eta    = m.eta;
+        const float cosI   = wo.z;
+        const float F      = fresnelDielectric(cosI, eta);
+        s.isDelta = true;
+        s.pdf     = 0.0f;
+        if (u.x < F) {
+            s.wi     = make_float3(-wo.x, -wo.y, wo.z);
+            s.weight = f3(scale);
+        } else {
+            const float sin2T = (1.0f - cosI * cosI) / (eta * eta);
+            const float cosT  = sqrtf(fmaxf(0.0f, 1.0f - sin2T));
+            s.wi = make_float3(-wo.x / eta, -wo.y / eta, -cosT);
+            // Radiance is scaled by (n_i / n_t)^2 across the interface (cancels on exit).
+            s.weight    = m.baseColor * (scale / (eta * eta));
+            s.refracted = true;
+        }
+        return true;
+    }
 
     // Thin-walled glass: delta reflection or straight-through transmission.
     if (uLobe < lp.glass) {

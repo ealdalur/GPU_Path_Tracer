@@ -6,10 +6,16 @@ Generates a small Blender-style test house for GPU Path Tracer:
     assets/test_house/house.usda   (same stage, human readable)
     assets/test_house/textures/*   (sky.exr 32-bit float, PBR PNGs)
 
+Contents: a room lit through a glass window by a UsdLuxDomeLight whose HDR sky has
+an intense solar disc, an emissive ceiling panel, crates, a gold sphere and a table
+holding two classic test scenes, each with its own small ceiling light and its
+opening facing the back wall (away from the window):
+  * the Cornell box (red/green walls, short + tall block)
+  * Henrik Wann Jensen's photon-mapping box (mirror sphere + glass sphere)
+
 Exercises: UsdPreviewSurface (+UsdUVTexture / UsdPrimvarReader_float2), sRGB and
-raw textures, thin window glass, alpha cut-out, clearcoat, metal, an emissive
-panel, identical meshes (BLAS de-duplication), a PointInstancer, a UsdGeomCamera
-and a UsdLuxDomeLight with an HDR sky containing an intense solar disc.
+raw textures, thin glass (window) and solid refracting glass (sphere), clearcoat,
+metal, emissive meshes, identical meshes (BLAS de-duplication) and a UsdGeomCamera.
 
 Requirements:  pip install usd-core numpy
 Usage:         python tools/make_test_scene.py [output_dir]
@@ -129,12 +135,6 @@ def make_roughness(n=256):
     y, x = np.mgrid[0:n, 0:n] / n
     r = 0.45 + 0.2 * np.sin(x * 30.0) * np.sin(y * 17.0)
     return (np.clip(r, 0, 1) * 255 + 0.5).astype(np.uint8)
-
-
-def make_fence_opacity(n=256):
-    y, x = np.mgrid[0:n, 0:n] / n
-    slats = ((x * 8.0) % 1.0) < 0.6
-    return (slats * 255).astype(np.uint8)
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +278,6 @@ def main():
     write_exr(os.path.join(tex_dir, "sky.exr"), make_sky(2048, 1024, sun_local))
     write_png(os.path.join(tex_dir, "floor_albedo.png"), make_floor_albedo())
     write_png(os.path.join(tex_dir, "floor_roughness.png"), make_roughness())
-    write_png(os.path.join(tex_dir, "fence_opacity.png"), make_fence_opacity())
 
     stage = Usd.Stage.CreateInMemory()
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -294,10 +293,15 @@ def main():
     m_glass = material(stage, f"{M}/WindowGlass", base=(0.95, 0.98, 0.97), rough=0.0, ior=1.52)
     m_crate = material(stage, f"{M}/CrateWood", base=(0.45, 0.30, 0.16), rough=0.6)
     m_gold = material(stage, f"{M}/Gold", base=(1.0, 0.78, 0.34), metal=1.0, rough=0.22)
-    m_red = material(stage, f"{M}/RedLacquer", base=(0.60, 0.04, 0.03), rough=0.45, clearcoat=1.0, cc_rough=0.03)
-    m_lamp = material(stage, f"{M}/LampPanel", base=(1, 1, 1), emissive=(6.0, 5.4, 4.6))
-    m_fence = material(stage, f"{M}/Fence", base=(0.25, 0.45, 0.20), rough=0.7, opacity_tex="./textures/fence_opacity.png", threshold=0.5)
-    m_book = material(stage, f"{M}/Book", base=(0.15, 0.25, 0.55), rough=0.5)
+    m_lamp = material(stage, f"{M}/LampPanel", base=(1, 1, 1), emissive=(3.0, 2.7, 2.3))
+    m_table = material(stage, f"{M}/TableWood", base=(0.32, 0.19, 0.09), rough=0.35, clearcoat=0.6, cc_rough=0.05)
+    # Classic Cornell box reflectances and light emission (as in the Mitsuba / PBRT scenes)
+    m_cb_white = material(stage, f"{M}/CornellWhite", base=(0.73, 0.73, 0.73), rough=1.0)
+    m_cb_red = material(stage, f"{M}/CornellRed", base=(0.63, 0.065, 0.05), rough=1.0)
+    m_cb_green = material(stage, f"{M}/CornellGreen", base=(0.14, 0.45, 0.091), rough=1.0)
+    m_cb_light = material(stage, f"{M}/CornellLight", base=(0.78, 0.78, 0.78), emissive=(17.0, 12.0, 4.0))
+    m_mirror = material(stage, f"{M}/MirrorChrome", base=(0.95, 0.95, 0.95), metal=1.0, rough=0.0)
+    m_sphere_glass = material(stage, f"{M}/SphereGlass", base=(1.0, 1.0, 1.0), rough=0.0, ior=1.5)
 
     # ---- Room shell (interior x[-3,3] y[-4,4] z[0,3]) --------------------------------
     G = "/root/house"
@@ -323,22 +327,60 @@ def main():
         # identical local geometry => one shared BLAS (like Blender linked duplicates)
         bind(box_mesh(stage, f"{F}/crate_{i}/mesh", (-0.3, -0.3, 0.0), (0.3, 0.3, 0.6)), m_crate)
     bind(sphere_mesh(stage, f"{F}/gold_sphere", 0.45, (0.6, -0.8, 0.45)), m_gold)
-    bind(box_mesh(stage, f"{F}/red_box", (-0.6, 0.6, 0.0), (0.2, 1.4, 0.8)), m_red)
     bind(box_mesh(stage, f"{F}/lamp_panel", (-1.0, -0.5, 2.96), (0.0, 0.5, 2.99)), m_lamp)
-    bind(box_mesh(stage, f"{F}/fence", (-2.95, -1.5, 0.0), (-2.9, 1.5, 1.2), uv_scale=1.0 / 3.0), m_fence)
 
-    # ---- PointInstancer: a row of books --------------------------------------------
-    pi = UsdGeom.PointInstancer.Define(stage, f"{F}/books")
-    proto_root = UsdGeom.Scope.Define(stage, f"{F}/books/prototypes")
-    book = box_mesh(stage, f"{F}/books/prototypes/book/mesh", (-0.03, -0.12, 0.0), (0.03, 0.12, 0.30))
-    UsdGeom.Xform.Define(stage, f"{F}/books/prototypes/book")
-    bind(book, m_book)
-    pi.CreatePrototypesRel().SetTargets([Sdf.Path(f"{F}/books/prototypes/book")])
-    n_books = 10
-    pi.CreateProtoIndicesAttr(Vt.IntArray([0] * n_books))
-    pi.CreatePositionsAttr(Vt.Vec3fArray([Gf.Vec3f(1.1 + 0.07 * i, 2.8, 0.6) for i in range(n_books)]))
-    pi.CreateOrientationsAttr(Vt.QuathArray([Gf.Quath(1, 0, 0, 0)] * n_books))
-    pi.CreateScalesAttr(Vt.Vec3fArray([Gf.Vec3f(1, 1, 0.8 + 0.05 * (i % 4)) for i in range(n_books)]))
+    # ---- Table (centre of the room, towards the back wall opposite the window) ---------
+    T = f"{F}/table"
+    xform(stage, T, translate=(-1.2, 0.0, 0.0))
+    top_lo, top_hi = (-0.40, -0.85, 0.71), (0.40, 0.85, 0.75)
+    bind(box_mesh(stage, f"{T}/top", top_lo, top_hi, uv_scale=1.0), m_table)
+    for i, (lx, ly) in enumerate([(-0.34, -0.79), (0.34, -0.79), (-0.34, 0.79), (0.34, 0.79)]):
+        # identical legs => one shared BLAS
+        xform(stage, f"{T}/leg_{i}", translate=(lx, ly, 0.0))
+        bind(box_mesh(stage, f"{T}/leg_{i}/mesh", (-0.03, -0.03, 0.0), (0.03, 0.03, 0.71)), m_table)
+
+    # ---- Cornell box + Jensen's photon-mapping box on the table ---------------------------
+    # Real Cornell-box size: 0.555 m interior.  Box-local frame: the open side is at x = 0
+    # and faces -X (away from the window, towards the back wall); the back wall is at x = D;
+    # +Y is "left" and -Y is "right" when looking into the box through the opening.
+    D = W = H = 0.555
+    t = 0.01          # wall thickness
+    table_top = top_hi[2]
+
+    def cornell_shell(root):
+        """Walls + ceiling light shared by both boxes (identical local geometry => shared BLAS)."""
+        bind(box_mesh(stage, f"{root}/floor", (0.0, -W / 2 - t, -t), (D + t, W / 2 + t, 0.0)), m_cb_white)
+        bind(box_mesh(stage, f"{root}/ceiling", (0.0, -W / 2 - t, H), (D + t, W / 2 + t, H + t)), m_cb_white)
+        bind(box_mesh(stage, f"{root}/back_wall", (D, -W / 2, 0.0), (D + t, W / 2, H)), m_cb_white)
+        bind(box_mesh(stage, f"{root}/left_wall_red", (0.0, W / 2, 0.0), (D, W / 2 + t, H)), m_cb_red)
+        bind(box_mesh(stage, f"{root}/right_wall_green", (0.0, -W / 2 - t, 0.0), (D, -W / 2, H)), m_cb_green)
+        # 13 x 10.5 cm area light just below the ceiling, centred (classic 130 x 105 mm)
+        bind(box_mesh(stage, f"{root}/light", (D / 2 - 0.065, -0.0525, H - 0.002), (D / 2 + 0.065, 0.0525, H - 0.0005)),
+             m_cb_light)
+
+    def place_box(path, y_center):
+        # Opening edge 0.08 m in from the table's back-wall-side edge; floor slab rests on the table.
+        return xform(stage, path, translate=(-1.2 + top_lo[0] + 0.08, y_center, table_top + t))
+
+    gap = 0.10
+    y_offset = (W + 2 * t + gap) / 2.0   # boxes side by side along the table, not touching
+
+    # Classic Cornell box: short block front-right, tall block back-left, both rotated.
+    CB = f"{F}/cornell_box"
+    place_box(CB, -y_offset)
+    cornell_shell(CB)
+    xform(stage, f"{CB}/short_block", translate=(0.19, -0.12, 0.0), rotate_xyz=(0, 0, -17.0))
+    bind(box_mesh(stage, f"{CB}/short_block/mesh", (-0.0825, -0.0825, 0.0), (0.0825, 0.0825, 0.165)), m_cb_white)
+    xform(stage, f"{CB}/tall_block", translate=(0.37, 0.12, 0.0), rotate_xyz=(0, 0, 17.0))
+    bind(box_mesh(stage, f"{CB}/tall_block/mesh", (-0.0825, -0.0825, 0.0), (0.0825, 0.0825, 0.33)), m_cb_white)
+
+    # Henrik Wann Jensen's box: mirror sphere back-left, glass sphere front-right.
+    JB = f"{F}/jensen_box"
+    place_box(JB, +y_offset)
+    cornell_shell(JB)
+    r = 0.1
+    bind(sphere_mesh(stage, f"{JB}/mirror_sphere", r, (0.37, 0.12, r)), m_mirror)
+    bind(sphere_mesh(stage, f"{JB}/glass_sphere", r, (0.19, -0.12, r)), m_sphere_glass)
 
     # ---- Camera -------------------------------------------------------------------------
     cam = UsdGeom.Camera.Define(stage, "/root/Camera")

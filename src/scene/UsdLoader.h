@@ -16,10 +16,18 @@
 
 namespace gpt {
 
+// How glass-named (glass/crystal) materials are rendered.
+enum class GlassMode {
+    Auto,   // per mesh: flat sheets thin, objects with volume solid (refracting)
+    Thin,   // always thin-walled (straight-through)
+    Solid,  // always solid (refracting)
+};
+
 struct UsdLoadOptions {
     std::string envOverride;          // replace/define the dome light texture
     int         previewMaxSize = 1024;// upper bound for GL navigation-renderer textures
-    bool        glassByName    = true;// materials named *glass*/*glazing* become thin glass
+    bool        glassByName    = true;// detect glass from material names (window/glass/crystal ...)
+    GlassMode   glassMode      = GlassMode::Auto;
     bool        verbose        = true;
 
     // VRAM texture budget.  By default the path-tracer textures get kTextureVramShare of the

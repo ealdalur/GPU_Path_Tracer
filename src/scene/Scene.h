@@ -38,7 +38,9 @@ struct Material {
     float       opacityThreshold   = 0.0f;
     float       clearcoat          = 0.0f;
     float       clearcoatRoughness = 0.01f;
-    bool        thinGlass          = false;
+    bool        thinGlass          = false;  // thin-walled (windows, panels): straight-through transmission
+    bool        solidGlass         = false;  // solid refracting dielectric (glass objects)
+    bool        solidGlassCandidate = false; // glass by name: thin or solid decided per mesh by shape
     float       transmission       = 0.0f;
     bool        alphaCutout        = false;
 
@@ -47,6 +49,8 @@ struct Material {
     bool isEmissive() const {
         return emissiveTex.valid() || emissive.x > 0.0f || emissive.y > 0.0f || emissive.z > 0.0f;
     }
+    bool isGlass() const { return thinGlass || solidGlass; }
+    // Solid glass is opaque to shadow rays (light through it arrives via refraction paths).
     bool needsAnyHit() const { return alphaCutout || thinGlass; }
 };
 
@@ -162,6 +166,8 @@ struct SceneStats {
     size_t previewBytes       = 0;   // GL navigation previews (approx., incl. mips)
     int    textureCap         = 0;   // max path-tracer texture size chosen by the VRAM budget (0 = full)
     size_t texturesDownsized  = 0;   // how many textures were reduced to textureCap
+    size_t thinGlassPieces    = 0;   // connected pieces of glass-named geometry rendered thin (sheets)
+    size_t solidGlassPieces   = 0;   // ... rendered as solid, refracting glass
     int    previewCap         = 1024;
     size_t meshPrimsInUsd     = 0;
     double loadSeconds        = 0.0;

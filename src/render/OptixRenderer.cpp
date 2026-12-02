@@ -88,7 +88,7 @@ GpuMaterial toGpuMaterial(const Material& m) {
     g.transmission       = m.transmission;
     g.clearcoat          = m.clearcoat;
     g.clearcoatRoughness = m.clearcoatRoughness;
-    g.flags = (m.thinGlass ? MAT_THIN_GLASS : 0u) | (m.alphaCutout ? MAT_ALPHA_CUTOUT : 0u) |
+    g.flags = (m.thinGlass ? MAT_THIN_GLASS : 0u) | (m.solidGlass ? MAT_SOLID_GLASS : 0u) | (m.alphaCutout ? MAT_ALPHA_CUTOUT : 0u) |
               (m.isEmissive() ? MAT_EMISSIVE : 0u) | (m.needsAnyHit() ? MAT_NEEDS_ANYHIT : 0u);
     g.baseColorTex = toTexRef(m.baseColorTex);
     g.emissiveTex  = toTexRef(m.emissiveTex);

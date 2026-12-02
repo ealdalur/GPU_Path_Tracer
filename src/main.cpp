@@ -64,6 +64,7 @@ struct CliOptions {
     bool        exitAfterScreenshot = false;
     bool        noVsync = false;
     bool        noGlassByName = false;
+    GlassMode   glassMode = GlassMode::Auto;
     bool        hideHud = false;
     int         textureBudgetMB = 0;
     int         maxTextureSize = 0;
@@ -84,7 +85,8 @@ void printUsage() {
         "  --screenshot <file>    save a PNG when converged (pt/live) or after a few frames (raster)\n"
         "  --exit                 quit after --screenshot\n"
         "  --no-vsync             disable vsync\n"
-        "  --no-glass-by-name     don't treat materials named *glass* as thin glass\n"
+        "  --no-glass-by-name     don't detect glass from material names (window/glass/crystal)\n"
+        "  --glass auto|thin|solid  glass-named objects: by shape (default), always thin, always solid\n"
         "  --hide-hud             start with the HUD hidden\n"
         "  --texture-budget-mb <n> path-tracer texture VRAM budget (default: 45%% of the GPU's VRAM)\n"
         "  --max-texture-size <n> force the max texture resolution in px (default: chosen from the budget)\n");
@@ -117,6 +119,13 @@ bool parseCli(int argc, char** argv, CliOptions& o) {
         else if (a == "--exit") o.exitAfterScreenshot = true;
         else if (a == "--no-vsync") o.noVsync = true;
         else if (a == "--no-glass-by-name") o.noGlassByName = true;
+        else if (a == "--glass") {
+            const std::string g = next("--glass");
+            if (g == "auto") o.glassMode = GlassMode::Auto;
+            else if (g == "thin") o.glassMode = GlassMode::Thin;
+            else if (g == "solid") o.glassMode = GlassMode::Solid;
+            else { std::fprintf(stderr, "--glass must be auto, thin or solid\n"); return false; }
+        }
         else if (a == "--hide-hud") o.hideHud = true;
         else if (a == "--texture-budget-mb") o.textureBudgetMB = std::max(0, std::atoi(next("--texture-budget-mb")));
         else if (a == "--max-texture-size") o.maxTextureSize = std::max(0, std::atoi(next("--max-texture-size")));
@@ -187,7 +196,15 @@ std::string modeName(RenderMode m) {
 
 void initCamera(Camera& cam, const Scene& scene, RenderSettings& s) {
     const float r = std::max(scene.radius(), 1e-3f);
-    s.moveSpeed = std::clamp(r * 0.015f, 0.00625f, 62.5f);
+    // Fly speed: a brisk walk in real-world units (USD metersPerUnit), so a single room
+    // and a whole neighbourhood move at the same speed.  The scene-size clamp only kicks
+    // in for non-human-scale scenes: crossing the scene (2r) takes between 4 s and ~7 min.
+    constexpr double kWalkSpeedMetersPerSecond = 2.4;
+    const double metersPerUnit = scene.metersPerUnit > 0.0 ? scene.metersPerUnit : 1.0;
+    const float  walk = float(kWalkSpeedMetersPerSecond / metersPerUnit);
+    s.moveSpeed = std::clamp(walk, r * 0.005f, r * 0.5f);
+    std::printf("Fly speed: %.3g units/s (%.2f m/s)%s\n", s.moveSpeed, s.moveSpeed * metersPerUnit,
+                s.moveSpeed != walk ? " - adjusted to the scene size" : "");
     s.livePosEpsilon = r * 1e-5f;
     if (scene.camera.valid) {
         cam.position  = scene.camera.position;
@@ -259,6 +276,7 @@ int main(int argc, char** argv) {
             UsdLoadOptions lo;
             lo.envOverride = cli.envPath;
             lo.glassByName = !cli.noGlassByName;
+            lo.glassMode   = cli.glassMode;
             lo.textureBudgetMB = size_t(cli.textureBudgetMB);
             lo.maxTextureSize  = cli.maxTextureSize;
             std::string err;

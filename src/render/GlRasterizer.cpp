@@ -414,7 +414,7 @@ bool GlRasterizer::initialize(const Scene& scene, size_t vramBytes, std::string&
         glVertexArrayAttribFormat(g.vao, 1, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float));
         glVertexArrayAttribFormat(g.vao, 2, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float));
         for (GLuint a = 0; a < 3; ++a) glVertexArrayAttribBinding(g.vao, a, 0);
-        for (const auto& sm : m.subMeshes) g.hasGlass |= scene.materials[sm.material].thinGlass;
+        for (const auto& sm : m.subMeshes) g.hasGlass |= scene.materials[sm.material].isGlass();
     }
 
     createShadowMap(vramBytes > (size_t(12) << 30) ? 4096 : 2048);
@@ -506,7 +506,7 @@ void GlRasterizer::bindMaterial(const Scene& scene, const Material& m, GLuint p,
     glUniform3fv(u.emissive, 1, glm::value_ptr(m.emissive));
     glUniform1f(u.metallic, m.metallic);
     glUniform1f(u.roughness, m.roughness);
-    glUniform1f(u.transmission, m.thinGlass ? m.transmission : 0.0f);
+    glUniform1f(u.transmission, m.isGlass() ? m.transmission : 0.0f);
     (void)scene;
 }
 
@@ -546,8 +546,8 @@ void GlRasterizer::drawInstances(const Scene& scene, GLuint p, bool shadowPass, 
         glBindVertexArray(g.vao);
         for (const SubMesh& sm : m.subMeshes) {
             const Material& mat = scene.materials[sm.material];
-            if (shadowPass && mat.thinGlass) continue;  // windows let the sun in
-            if (!shadowPass && (mat.thinGlass != glassPass)) continue;
+            if (shadowPass && mat.thinGlass) continue;  // windows let the sun in (solid glass casts a shadow, as in the path tracer)
+            if (!shadowPass && (mat.isGlass() != glassPass)) continue;
             bindMaterial(scene, mat, p, shadowPass);
             glDrawElements(GL_TRIANGLES, GLsizei(sm.indexCount), GL_UNSIGNED_INT,
                            reinterpret_cast<const void*>(uintptr_t(sm.firstIndex) * sizeof(uint32_t)));

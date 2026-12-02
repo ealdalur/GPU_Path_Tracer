@@ -20,6 +20,7 @@ enum MaterialFlags : uint32_t {
     MAT_ALPHA_CUTOUT = 1u << 1,  // opacity < opacityThreshold => hole
     MAT_EMISSIVE     = 1u << 2,
     MAT_NEEDS_ANYHIT = 1u << 3,  // cutout or transmissive => any-hit required
+    MAT_SOLID_GLASS  = 1u << 4,  // solid refracting dielectric (glass objects, wine glass stems, ...)
 };
 
 enum MeshFlags : uint32_t {

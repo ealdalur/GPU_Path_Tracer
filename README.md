@@ -101,6 +101,7 @@ GPU_Path_Tracer.exe path\to\house_scene.usdc
 | `--screenshot <file.png>` `--exit` | Save a PNG when converged (pt/live) or after 5 frames (raster), then quit (batch rendering) |
 | `--texture-budget-mb <n>` | Path-tracer texture VRAM budget (default: 45% of the GPU's VRAM, see §6) |
 | `--max-texture-size <n>` | Force the max texture resolution in px instead of choosing it from the budget |
+| `--glass auto\|thin\|solid` | How glass-named objects render: decided per piece by shape (default), always thin, always solid (see §5) |
 | `--no-vsync`, `--hide-hud`, `--no-glass-by-name` | |
 
 Example offline render:
@@ -128,10 +129,17 @@ The HUD exposes `max_spp` (16–16384), `batch_spp` (1–256), `denoise_spp` (16
 
 ### A test scene
 
-`tools/make_test_scene.py` generates `assets/test_house/house.usdc` (and a `.usda` copy). This is a small Z-up "Blender-style" room covering everything the loader supports:
-* a window with thin glass, textured floor (sRGB albedo and raw roughness), an alpha-cutout fence, and clearcoat / metal / emissive materials
-* duplicated meshes and a PointInstancer
+`tools/make_test_scene.py` generates `assets/test_house/house.usdc` (and a `.usda` copy). This is a small Z-up "Blender-style" room:
+* a window with thin glass, a textured floor (sRGB albedo and raw roughness), crates, a gold metal sphere and an emissive ceiling panel
+* a table holding two classic test scenes at real size (55.5 cm), each with its own small ceiling light. Their openings face the back wall, away from the window.
+  * **the Cornell box:** red and green walls, a short block and a tall block
+  * **Henrik Wann Jensen's photon-mapping box:** a mirror sphere and a glass sphere
+  * Both boxes and the table legs share geometry, which tests BLAS de-duplication.
 * a USD camera and a dome light whose 32-bit `sky.exr` contains a ~10⁴-radiance solar disc
+
+The default camera looks towards the window, so it sees the boxes from the side. Fly around the table to look into the openings.
+
+The glass sphere is solid, refracting glass: it shows an inverted view of the box and focuses the box light into a bright caustic on the floor beneath it. That caustic comes only from random light paths, so it needs more samples than the rest of the image to look smooth.
 
 The generated files are not in the repository (`/assets/` is git-ignored; `sky.exr` alone is ~25 MB), so on a fresh clone you create them once.
 
@@ -181,7 +189,22 @@ In VS Code, **F5** launches the same scene (see `.vscode/launch.json`).
 
 *File → Export → Universal Scene Description (.usdc)*: enable **Materials** (UsdPreviewSurface), **UV Maps**, **Normals** and **Export Textures** (relative `./textures/`). Export the World as a dome light, or pass `--env sky.exr`. Enable **Instancing** to keep linked duplicates as shared BLAS.
 
-* **Glass:** UsdPreviewSurface has no transmission input, and Blender does not export it. Materials whose name contains `glass` or `glazing` become thin-walled architectural glass, and so does any material with constant `opacity < 1` (transmission = 1 − opacity). Opacity *textures*, or `opacityThreshold > 0`, are alpha cut-outs.
+* **Glass:** UsdPreviewSurface has no transmission input, and Blender does not export one, so glass is recognised from the material and the geometry. There are two kinds:
+  * **Thin glass** lets light pass straight through, so sunlight reaches rooms through windows cheaply.
+  * **Solid glass** refracts light with Fresnel reflection and total internal reflection. It's what glass objects such as wine glasses (including the solid stem), bottles, lenses and glass balls need.
+
+  Material names are split into whole words (`Neighbor_WinGlass` becomes *neighbor / win / glass*, `WineGlass` becomes *wine / glass*), and the rules are applied in this order:
+
+  | Material | Rendered as |
+  |---|---|
+  | Opacity texture, or `opacityThreshold > 0` | alpha cut-out (leaves, fences, decals) |
+  | Name word `window`, `win`, `windshield`, `windscreen` or `glazing` | thin glass |
+  | Name word `glass` or `crystal` | decided **per connected piece of geometry**: pieces thinner than 4% of their width (panes, shower panels, shelves) are thin; pieces with volume are solid |
+  | Any other material with constant `opacity < 1` (light bulbs, water surfaces) | thin glass, transmission = 1 − opacity |
+
+  The load summary reports how many glass pieces became solid and thin. `GPT_USD_DEBUG=1` lists every piece with its material, thickness ratio and decision. Override the shape decision with `--glass thin` or `--glass solid`.
+  * Solid glass casts real shadows. Light coming *through* it (caustics) is found only by random light paths, so it converges more slowly.
+  * A glass object modelled as a single open surface (no wall thickness) is treated as a filled solid.
 * **Up axis:** Z-up stages are converted to Y-up on load.
 * **Dome orientation:** the code follows the USD/Hydra lat-long convention (+Y pole, u = 0.5 → +Z) together with the light's transform. If the sun lands in the wrong place, use **Dome Rotation** in the HUD or `--env-rotation`.
 
@@ -200,7 +223,7 @@ src/render/OptixDenoiserWrapper.* AI denoiser (albedo + normal guides, automatic
 src/render/PostProcess.cu        AOV resolve, exposure + ACES/AgX tone mapping, ray-count reduction
 src/render/GlRasterizer.*        GL 4.6 navigation renderer, shadow map, PBO interop + blit
 src/shaders/pathtracer.cu        raygen / closest-hit / any-hit / miss programs
-src/shaders/Bsdf.h               principled BSDF (Lambert + GGX VNDF + clearcoat + thin glass)
+src/shaders/Bsdf.h               principled BSDF (Lambert + GGX VNDF + clearcoat + thin and solid glass)
 src/ui/HudOverlay.*              Dear ImGui + ImPlot HUD
 ```
 
@@ -233,6 +256,7 @@ Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR 
 * *Next-event estimation:* the dome is importance-sampled through a luminance·sinθ 2D CDF built on the GPU, so shadow rays concentrate on the solar disc. Distant lights (cone sampling) and emissive triangles (chosen by a power CDF) are also sampled.
 * *MIS:* NEE and BSDF sampling are combined with the power heuristic at every non-delta vertex, including exact env and triangle-light pdfs on BSDF hits.
 * *Thin glass:* transmission is treated as **null scattering**: direction, MIS pdf and the last scattering vertex are carried through the window. Sunlight reaching the room through NEE (any-hit transmittance) is therefore never double counted by BSDF paths.
+* *Solid glass:* a smooth dielectric. Fresnel picks mirror reflection or Snell refraction; `eta` comes from whether the ray hit the front face (entering) or back face (leaving); total internal reflection is included. Radiance is scaled by (n<sub>i</sub>/n<sub>t</sub>)² across each interface, which cancels when the ray leaves again. Solid glass is opaque to shadow rays. Delta glass interactions have their own budget of 24 per path, so wine glasses and glass inside glass don't use up the diffuse bounce limit.
 * Russian roulette starts at bounce 3. The firefly clamp only affects indirect contributions.
 
 **Denoiser.** The OptiX denoiser runs with albedo and normal guides averaged over all jittered samples (first non-glass hit). On OptiX 9 the deprecated `OPTIX_DENOISER_MODEL_KIND_HDR` maps to `AOV`, which takes world-space normals. On OptiX 8.1 HDR is used with camera-space normals. If state plus scratch would not fit into free VRAM minus 512 MB, `optixUtilDenoiserInvokeTiled` runs automatically, with whole-image intensity and average colour.
@@ -251,7 +275,7 @@ Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR 
 **Known limitations**
 * Only Dome, Distant and emissive-mesh lights are supported; Sphere, Rect and Disk lights are ignored.
 * Textures always wrap (repeat) and have no mip-maps in the path tracer.
-* Glass is thin-walled with delta reflection/refraction, so roughness is ignored.
+* Glass (thin and solid) is perfectly smooth, so roughness is ignored and frosted glass renders clear. Coloured solid glass is tinted per interface by its base colour (no volume absorption), and nested media (liquid inside a glass) assume air on the other side of each surface.
 * For files that need composition (references, payloads, sublayers, variants), TinyUSDZ v0.9.1 drops PointInstancer prototypes.
 * Only the first UsdGeomCamera is used, and the first dome / distant light.
 * The tiled-denoiser path is selected automatically but was not triggered in testing (the test scene fits in VRAM).
