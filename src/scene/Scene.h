@@ -151,6 +151,8 @@ struct EnvironmentLight {
     glm::vec3 sunDirLocal{0.0f, 1.0f, 0.0f};  // brightest texel direction
     glm::vec3 sunRadiance{0.0f};             // average radiance of the solar disc region
     float     sunSolidAngle = 0.0f;
+    glm::vec3 skyPeakDirLocal{0.0f, 1.0f, 0.0f};  // soft sun: brightest above the horizon vs its row (diagnostics)
+    float     skyPeakRatio  = 0.0f;              // ... its luminance / the mean of its texture row
     glm::vec3 avgUpper{0.5f};                // mean radiance of the upper (+Y local) hemisphere, sun excluded
     glm::vec3 avgLower{0.2f};
 };

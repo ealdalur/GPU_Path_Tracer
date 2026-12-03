@@ -215,7 +215,7 @@ In VS Code, **F5** launches the same scene (see `.vscode/launch.json`).
   * A glass object modelled as a single open surface (no wall thickness) renders as a thin sheet.
   * Textures are read with straight (unassociated) alpha, as UsdUVTexture defines, so an RGBA texture's colour is never darkened by its own alpha.
 * **Up axis:** Z-up stages are converted to Y-up on load.
-* **Dome orientation:** the code follows the USD/Hydra lat-long convention (+Y pole, u = 0.5 → +Z) together with the light's transform. If the sun lands in the wrong place, use **Dome Rotation** in the HUD or `--env-rotation`.
+* **Dome orientation:** the code follows the USD/Hydra lat-long convention (+Y pole, u = 0.5 → +Z) together with the light's transform (this matches Blender's equirect mapping under the `rotateXYZ(90, 0, 90)` its exporter writes). The load summary prints where the sky texture's sun is (its disc, or the soft glow of a sky rendered without one) and where the `DistantLight` is, and adds a NOTE when they are more than 5° apart: the shadows then won't line up with the bright part of the sky. **Dome Rotation** in the HUD or `--env-rotation <deg>` adds that many degrees to the dome's azimuth (counter-clockwise seen from above). Rotating by the azimuth difference the summary reports puts the glow back around the sun.
 
 ## 6. Implementation notes
 
@@ -263,6 +263,7 @@ Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR 
 
 **Light transport.**
 * *Next-event estimation:* the dome is importance-sampled through a luminance·sinθ 2D CDF built on the GPU, so shadow rays concentrate on the solar disc. Distant lights (cone sampling) and emissive triangles (chosen by a power CDF) are also sampled.
+* *The sun disc:* a `DistantLight` with a non-zero `angle` is also a disc in the sky that camera and BSDF rays can hit (MIS against its cone samples). So the sun is visible in the sky (when the dome is visible to the camera), mirrors, windows and still water reflect it, and sunlight refracted through water or solid glass lights what's behind (caustics, e.g. on a pool floor). Those caustics come only from BSDF rays finding a 0.5° disc, so they converge slowly. An `angle` of 0 stays a delta light that only NEE reaches.
 * *MIS:* NEE and BSDF sampling are combined with the power heuristic at every non-delta vertex, including exact env and triangle-light pdfs on BSDF hits.
 * *Smooth thin transmission:* treated as **null scattering**: direction, MIS pdf and the last scattering vertex are carried through the window. Sunlight reaching the room through NEE (any-hit transmittance) is therefore never double counted by BSDF paths.
 * *Frosted sheets and NEE:* a shadow ray through a frosted sheet ignores the few degrees of blur the sheet adds. That approximation is used only for the receiver's wide lobes (diffuse, or GGX roughness ≥ 0.5): the NEE sample is weighted by those lobes' share of the BSDF pdf, and a BSDF sample from a wide lobe that then scatters through the sheet doesn't collect the lights behind it. Glossy lobes take the exact route through the sheet's own BSDF, so a polished floor still reflects the frosted glow. In the test scene this removes the fireflies behind the sunlit frosted screen at the cost of a slightly sharper sun patch (≤ 16% locally, 0.1% overall).
@@ -288,5 +289,6 @@ Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR 
 * Textures always wrap (repeat) and have no mip-maps in the path tracer.
 * Light through frosted glass reaching diffuse surfaces is not blurred (see *Frosted sheets and NEE*). Coloured solid glass is tinted per interface by its base colour (no volume absorption), and nested media (liquid inside a glass) assume air on the other side of each surface.
 * For files that need composition (references, payloads, sublayers, variants), TinyUSDZ v0.9.1 drops PointInstancer prototypes.
-* Only the first UsdGeomCamera is used, and the first dome / distant light.
+* Only the first dome / distant light is used.
+* Sun caustics (through pool water, solid glass) are found only by BSDF rays, so they show as sparkly noise until many samples have accumulated. The firefly clamp doesn't apply to them, since they come after the first bounce off the floor.
 * The tiled-denoiser path is selected automatically but was not triggered in testing (the test scene fits in VRAM).

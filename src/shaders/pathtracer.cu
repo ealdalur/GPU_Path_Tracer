@@ -263,6 +263,17 @@ GPT_INLINE float triLightPdfSolidAngle(const GpuTriLight& L, float dist2, float 
     return params.pSelectTri * L.selectPdf * dist2 / (cosL * L.area);
 }
 
+// A distant light with a non-zero angle is a disc in the sky that rays can hit: Le is its
+// radiance along dir and pdf its NEE solid-angle pdf (for MIS).  Delta lights are never hit.
+GPT_INLINE bool distantDiscHit(float3 dir, float3& Le, float& pdf) {
+    const GpuDistantLight& d = params.distant;
+    if (!d.enabled || params.pSelectDistant <= 0.0f || d.cosThetaMax >= 0.999999f) return false;
+    if (dot(dir, d.direction) < d.cosThetaMax) return false;
+    Le  = d.radiance;
+    pdf = params.pSelectDistant / (kTwoPi * (1.0f - d.cosThetaMax));
+    return true;
+}
+
 GPT_INLINE bool sampleLight(float3 P, Pcg32& rng, LightSample& ls) {
     const float uSel = rng.next1D();
     const float2 u   = rng.next2D();
@@ -280,8 +291,8 @@ GPT_INLINE bool sampleLight(float3 P, Pcg32& rng, LightSample& ls) {
     if (uSel < params.pSelectEnv + params.pSelectDistant) {
         const GpuDistantLight& d = params.distant;
         ls.dist  = kInfinity;
-        ls.noMis = true;  // never hit by BSDF rays
-        if (d.cosThetaMax >= 0.999999f) {
+        ls.noMis = d.cosThetaMax >= 0.999999f;  // a delta light is never hit by BSDF rays
+        if (ls.noMis) {
             ls.wi  = d.direction;
             ls.Li  = d.radiance;  // irradiance for a delta light
             ls.pdf = params.pSelectDistant;
@@ -416,6 +427,14 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
                 if (!prevDelta) w = powerHeuristic(prevPdf, envPdf(dir) * params.pSelectEnv);
                 addContribution(res.radiance, beta * Le * w, scatters >= 2);
                 if (!guideDone) res.albedo = guideTint * fminf3(Le, 1.0f);
+            }
+            // The sun disc (MIS against its NEE samples).  Seen by the camera when the dome is.
+            float3 Ls;
+            float  sunPdf;
+            if (!lightsCovered && (scatters > 0 || params.env.visibleToCamera || !params.env.enabled) &&
+                distantDiscHit(dir, Ls, sunPdf)) {
+                const float w = prevDelta ? 1.0f : powerHeuristic(prevPdf, sunPdf);
+                addContribution(res.radiance, beta * Ls * w, scatters >= 2);
             }
             break;
         }

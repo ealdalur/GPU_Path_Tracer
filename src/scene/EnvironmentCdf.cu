@@ -141,6 +141,30 @@ void computeEnvironmentStats(const float* px, int W, int H, EnvironmentLight& en
     meanLum /= std::max(wsum, 1e-9);
     env.sunDirLocal = latLongDir((float(best % W) + 0.5f) / W, (float(best / W) + 0.5f) / H);
 
+    // Where a soft, painted-in sun sits when the texture has no sharp disc (diagnostics only):
+    // the texel at least 3 degrees above the world horizon that is brightest relative to the
+    // mean of its texture row, which takes out the sky's smooth horizon-to-zenith gradient.
+    {
+        const float minUp = std::sin(3.0f * kPiF / 180.0f);
+        float  peak = 0.0f;
+        size_t at   = 0;
+        for (int y = 0; y < H; ++y) {
+            double rowSum = 0.0;
+            for (int x = 0; x < W; ++x) rowSum += lum(px + (size_t(y) * W + x) * 4);
+            const float rowMean = float(rowSum / W);
+            if (rowMean <= 0.0f) continue;
+            for (int x = 0; x < W; ++x) {
+                const glm::vec3 d = env.localToWorld * latLongDir((x + 0.5f) / W, (y + 0.5f) / H);
+                if (d.y < minUp) continue;
+                const size_t i = size_t(y) * W + x;
+                const float  r = lum(px + i * 4) / rowMean;
+                if (r > peak) { peak = r; at = i; }
+            }
+        }
+        env.skyPeakDirLocal = latLongDir((float(at % W) + 0.5f) / W, (float(at / W) + 0.5f) / H);
+        env.skyPeakRatio    = peak;
+    }
+
     // A "sun" exists if the peak is far above the mean sky.
     const bool  hasSun = bestLum > 50.0f * float(meanLum) && bestLum > 0.0f;
     const float sunThreshold = hasSun ? 0.05f * bestLum : std::numeric_limits<float>::max();

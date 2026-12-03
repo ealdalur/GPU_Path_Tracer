@@ -1511,6 +1511,35 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
                     scene.env.image ? scene.env.image->height : 0, info.dome.found ? "" : "  [no UsdLuxDomeLight]");
         std::printf("  distant lights: %zu, cameras: %zu%s\n", scene.distantLights.size(), scene.cameras.size(),
                     scene.camera.valid ? "" : " (camera placed automatically)");
+        // Where the sun is in the sky texture (its disc, or else a soft painted-in glow) vs. the
+        // distant light that casts the shadows.  In the stage's own frame: elevation above the
+        // ground plane, azimuth in it from +X towards +Y (Z-up) or -Z (Y-up).
+        {
+            auto describe = [&](const char* what, glm::vec3 w) {
+                glm::vec3 s = glm::normalize(w);
+                if (scene.convertedFromZUp) s = glm::vec3(s.x, -s.z, s.y);  // inverse of (x,y,z) -> (x,z,-y)
+                const float up = scene.convertedFromZUp ? s.z : s.y;
+                const float az = scene.convertedFromZUp ? std::atan2(s.y, s.x) : std::atan2(-s.z, s.x);
+                std::printf("  %-15s elevation %5.1f deg, azimuth %6.1f deg\n", what,
+                            glm::degrees(std::asin(std::clamp(up, -1.0f, 1.0f))), glm::degrees(az));
+            };
+            const bool texSky = scene.env.valid && !scene.env.procedural;
+            const bool disc   = texSky && scene.env.sunSolidAngle > 0.0f;
+            const bool glow   = texSky && !disc && scene.env.skyPeakRatio >= 1.5f;
+            const glm::vec3 skySun =
+                scene.env.localToWorld * (disc ? scene.env.sunDirLocal : scene.env.skyPeakDirLocal);
+            if (disc) describe("sky sun disc:", skySun);
+            if (glow) describe("sky sun glow:", skySun);
+            if (!scene.distantLights.empty()) {
+                const glm::vec3 L = scene.distantLights.front().direction;
+                describe("distant light:", L);
+                const float c   = glm::dot(glm::normalize(skySun), glm::normalize(L));
+                const float deg = glm::degrees(std::acos(std::clamp(c, -1.0f, 1.0f)));
+                if ((disc || glow) && deg > 5.0f)
+                    std::printf("  NOTE: the sky texture's sun is %.0f deg away from the distant light - shadows\n"
+                                "        will not line up with the bright part of the sky\n", deg);
+            }
+        }
         std::printf("  loaded in %.2f s\n", scene.stats.loadSeconds);
         timer.print();
     }
