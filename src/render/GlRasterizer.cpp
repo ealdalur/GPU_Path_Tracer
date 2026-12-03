@@ -3,13 +3,16 @@
 #include <glad/glad.h>  // must precede cuda_gl_interop.h
 #include <cuda_gl_interop.h>
 
+#include "core/AutoExposure.h"
 #include "core/CudaCheck.h"
+#include "render/PostProcess.h"
 
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace gpt {
@@ -18,6 +21,35 @@ namespace {
 // ---------------------------------------------------------------------------
 //  GLSL
 // ---------------------------------------------------------------------------
+const char* kToneMapGLSL = R"GLSL(
+vec3 acesFitted(vec3 c) {
+    const mat3 inM = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
+    const mat3 outM = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
+    vec3 v = inM * c;
+    vec3 a = v * (v + 0.0245786) - 0.000090537;
+    vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    return outM * (a / b);
+}
+vec3 agx(vec3 c) {
+    const mat3 m = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                        0.0784335999999992, 0.878468636469772, 0.0784336,
+                        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const mat3 mi = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+                         -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+                         -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    const float minEv = -12.47393, maxEv = 4.026069;
+    vec3 v = clamp(log2(max(m * c, vec3(1e-10))), minEv, maxEv);
+    v = (v - minEv) / (maxEv - minEv);
+    vec3 v2 = v * v, v4 = v2 * v2;
+    v = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+    return pow(max(mi * v, vec3(0.0)), vec3(2.2));
+}
+vec3 srgbOetf(vec3 x) {
+    x = clamp(x, 0.0, 1.0);
+    return mix(12.92 * x, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x));
+}
+)GLSL";
+
 const char* kSceneVS = R"GLSL(
 #version 460 core
 layout(location = 0) in vec3 aPos;
@@ -47,7 +79,8 @@ in vec3 vWorldPos;
 in vec3 vNormal;
 in vec2 vUV;
 in vec4 vLightPos;
-out vec4 fragColor;
+layout(location = 0) out vec4  fragColor;
+layout(location = 1) out float fragLum;   // linear luminance before exposure (auto-exposure meter)
 
 // Texture slots: 0 base, 1 normal, 2 roughness, 3 metallic, 4 emissive, 5 opacity
 uniform sampler2D tTex[6];
@@ -112,33 +145,7 @@ float shadowPcf(vec3 N, vec3 L) {
     return sum / 25.0;
 }
 
-vec3 acesFitted(vec3 c) {
-    const mat3 inM = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
-    const mat3 outM = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
-    vec3 v = inM * c;
-    vec3 a = v * (v + 0.0245786) - 0.000090537;
-    vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
-    return outM * (a / b);
-}
-vec3 agx(vec3 c) {
-    const mat3 m = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
-                        0.0784335999999992, 0.878468636469772, 0.0784336,
-                        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
-    const mat3 mi = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
-                         -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
-                         -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
-    const float minEv = -12.47393, maxEv = 4.026069;
-    vec3 v = clamp(log2(max(m * c, vec3(1e-10))), minEv, maxEv);
-    v = (v - minEv) / (maxEv - minEv);
-    vec3 v2 = v * v, v4 = v2 * v2;
-    v = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
-    return pow(max(mi * v, vec3(0.0)), vec3(2.2));
-}
-vec3 srgbOetf(vec3 x) {
-    x = clamp(x, 0.0, 1.0);
-    return mix(12.92 * x, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x));
-}
-
+%TONEMAP%
 void main() {
     vec3 base = uBaseColor;
     float alpha = uOpacity;
@@ -183,6 +190,7 @@ void main() {
 
     if (uTransmission > 0.0) alpha = clamp(1.0 - 0.85 * uTransmission, 0.08, 1.0);
 
+    fragLum = dot(color, vec3(0.2126, 0.7152, 0.0722));
     color *= uExposure;
     if (uToneMapper == 0) color = acesFitted(color);
     else if (uToneMapper == 1) color = agx(color);
@@ -221,6 +229,59 @@ void main() {
     if (a < uAlphaCutoff) discard;
 }
 )GLSL";
+
+// Sky background: the dome's lat-long HDR (same mapping as the path tracer: +Y up,
+// u = (atan2(z, x) + pi/2) / 2pi, v = acos(y) / pi from the top) plus the sun disc of
+// an angular DistantLight, drawn at the far plane behind the opaque geometry.
+const char* kSkyVS = R"GLSL(
+#version 460 core
+out vec2 vNdc;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0;
+    vNdc = p;
+    gl_Position = vec4(p, 1.0, 1.0);
+}
+)GLSL";
+
+const char* kSkyFS = R"GLSL(
+#version 460 core
+in vec2 vNdc;
+layout(location = 0) out vec4  fragColor;
+layout(location = 1) out float fragLum;
+uniform sampler2D tSky;
+uniform mat4  uInvViewProj;
+uniform vec3  uCamPos;
+uniform mat3  uWorldToLocal;
+uniform vec3  uSkyTint;      // 0 when there is no dome or it is hidden from the camera
+uniform vec4  uSunDisc;      // direction, cos(half angle)
+uniform vec3  uSunRadiance;  // 0 when there is no visible disc
+uniform float uExposure;
+uniform int   uToneMapper;
+const float PI = 3.14159265358979;
+%TONEMAP%
+void main() {
+    vec4 nearP = uInvViewProj * vec4(vNdc, -1.0, 1.0);
+    vec3 dir   = normalize(nearP.xyz / nearP.w - uCamPos);
+    vec3 l     = normalize(uWorldToLocal * dir);
+    float u    = fract((atan(l.z, l.x) + 0.5 * PI) / (2.0 * PI));
+    float v    = acos(clamp(l.y, -1.0, 1.0)) / PI;
+    vec3 color = textureLod(tSky, vec2(u, v), 0.0).rgb * uSkyTint;
+    if (dot(dir, uSunDisc.xyz) >= uSunDisc.w) color += uSunRadiance;
+    fragLum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    color *= uExposure;
+    if (uToneMapper == 0) color = acesFitted(color);
+    else if (uToneMapper == 1) color = agx(color);
+    fragColor = vec4(srgbOetf(color), 1.0);
+}
+)GLSL";
+
+// Substitutes the shared tone-mapping functions into a fragment shader template.
+std::string withToneMap(const char* src) {
+    std::string s = src;
+    const size_t at = s.find("%TONEMAP%");
+    if (at != std::string::npos) s.replace(at, 9, kToneMapGLSL);
+    return s;
+}
 
 const char* kBlitVS = R"GLSL(
 #version 460 core
@@ -343,17 +404,25 @@ void GlRasterizer::destroy() {
         if (*t) { glDeleteTextures(1, t); *t = 0; }
     if (shadowFbo_) glDeleteFramebuffers(1, &shadowFbo_);
     shadowFbo_ = 0;
-    for (GLuint* p : {&progScene_, &progShadow_, &progBlit_})
+    ensureSceneTarget(0, 0);
+    if (meterFence_) glDeleteSync(meterFence_);
+    meterFence_ = nullptr;
+    if (meterPbo_) glDeleteBuffers(1, &meterPbo_);
+    meterPbo_ = 0;
+    if (skyTex_) glDeleteTextures(1, &skyTex_);
+    skyTex_ = 0;
+    for (GLuint* p : {&progScene_, &progShadow_, &progBlit_, &progSky_})
         if (*p) { glDeleteProgram(*p); *p = 0; }
     if (blitVao_) glDeleteVertexArrays(1, &blitVao_);
     blitVao_ = 0;
 }
 
 bool GlRasterizer::initialize(const Scene& scene, size_t vramBytes, std::string& err) {
-    progScene_  = linkProgram(kSceneVS, kSceneFS, err);
+    progScene_  = linkProgram(kSceneVS, withToneMap(kSceneFS).c_str(), err);
     progShadow_ = linkProgram(kShadowVS, kShadowFS, err);
     progBlit_   = linkProgram(kBlitVS, kBlitFS, err);
-    if (!progScene_ || !progShadow_ || !progBlit_) return false;
+    progSky_    = linkProgram(kSkyVS, withToneMap(kSkyFS).c_str(), err);
+    if (!progScene_ || !progShadow_ || !progBlit_ || !progSky_) return false;
     setSamplerArray(progScene_);
     glUniform1i(loc(progScene_, "tShadow"), 6);
     setSamplerArray(progShadow_);
@@ -362,6 +431,9 @@ bool GlRasterizer::initialize(const Scene& scene, size_t vramBytes, std::string&
     glUseProgram(progBlit_);
     glUniform1i(loc(progBlit_, "tImage"), 0);
     glCreateVertexArrays(1, &blitVao_);
+    glUseProgram(progSky_);
+    glUniform1i(loc(progSky_, "tSky"), 7);
+    createSkyTexture(scene);
 
     whiteTex_      = makeSolidTexture(255, 255, 255, 255);
     flatNormalTex_ = makeSolidTexture(128, 128, 255, 255);
@@ -455,6 +527,23 @@ void GlRasterizer::updateLighting(const Scene& scene, const RenderSettings& s) {
         sunDir_        = glm::normalize(env.valid ? l2w * env.sunDirLocal : glm::vec3(0.3f, 0.8f, 0.2f));
         sunIrradiance_ = glm::vec3(lum(env.avgUpper * tint) * 1.5f);
     }
+    // Sky background, matching what the path tracer's camera rays see: the dome (unless
+    // hidden from the camera) and the disc of an angular DistantLight.
+    const bool domeEnabled = env.valid && lum(tint) > 0.0f;
+    skyWorldToLocal_ = glm::transpose(l2w);
+    skyTint_         = (domeEnabled && s.envVisibleToCamera && skyTex_) ? tint : glm::vec3(0.0f);
+    sunDisc_         = glm::vec4(0, 1, 0, 2);
+    sunDiscRadiance_ = glm::vec3(0.0f);
+    if (!scene.distantLights.empty() && (s.envVisibleToCamera || !domeEnabled)) {
+        const DistantLight& L = scene.distantLights.front();
+        const float half = glm::radians(std::clamp(L.angleDeg, 0.0f, 20.0f) * 0.5f);
+        if (half > 1e-5f) {
+            const float cosMax = std::cos(half);
+            sunDisc_         = glm::vec4(glm::normalize(L.direction), cosMax);
+            sunDiscRadiance_ = L.irradiance() / (2.0f * glm::pi<float>() * (1.0f - cosMax));
+        }
+    }
+
     if (sunDir_.y < 0.02f) sunIrradiance_ *= std::max(0.0f, sunDir_.y + 0.02f) * 50.0f;  // sun below horizon
     sunIrradiance_ *= s.rasterSunScale;
     // Hemisphere ambient.  Architectural interiors are filled mostly by inter-reflected
@@ -579,7 +668,8 @@ void GlRasterizer::renderShadowPass(const Scene& scene) {
     shadowDirty_ = false;
 }
 
-void GlRasterizer::renderScene(const Scene& scene, const Camera& cam, const RenderSettings& s, int vpW, int vpH) {
+void GlRasterizer::renderScene(const Scene& scene, const Camera& cam, const RenderSettings& s, int vpW, int vpH,
+                               bool meter) {
     drawCalls_ = 0;
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
@@ -589,10 +679,16 @@ void GlRasterizer::renderScene(const Scene& scene, const Camera& cam, const Rend
 
     if (s.rasterShadows && shadowDirty_) renderShadowPass(scene);
 
+    ensureSceneTarget(vpW, vpH);
+    glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo_);
     glViewport(0, 0, vpW, vpH);
-    const glm::vec3 sky = glm::clamp(skyColor_ * std::exp2(s.exposureEV) * 0.25f, glm::vec3(0.0f), glm::vec3(1.0f));
-    glClearColor(sky.x, sky.y, sky.z, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // Everything not covered by geometry is drawn by the sky pass below.
+    const float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float clearLum[4]   = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float clearDepth    = 1.0f;
+    glClearNamedFramebufferfv(sceneFbo_, GL_COLOR, 0, clearColor);
+    glClearNamedFramebufferfv(sceneFbo_, GL_COLOR, 1, clearLum);
+    glClearNamedFramebufferfv(sceneFbo_, GL_DEPTH, 0, &clearDepth);
 
     const float aspect = float(vpW) / float(std::max(vpH, 1));
     const glm::mat4 viewProj = cam.projMatrix(aspect) * cam.viewMatrix();
@@ -612,14 +708,125 @@ void GlRasterizer::renderScene(const Scene& scene, const Camera& cam, const Rend
 
     drawInstances(scene, progScene_, false, false, viewProj);
 
-    // Thin glass: blended, no depth writes.
+    // Sky at the far plane, only where no opaque geometry was drawn (before the glass,
+    // so the window panes blend over it).
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    glUseProgram(progSky_);
+    const glm::mat4 invViewProj = glm::inverse(viewProj);
+    glUniformMatrix4fv(loc(progSky_, "uInvViewProj"), 1, GL_FALSE, glm::value_ptr(invViewProj));
+    glUniform3fv(loc(progSky_, "uCamPos"), 1, glm::value_ptr(cam.position));
+    glUniformMatrix3fv(loc(progSky_, "uWorldToLocal"), 1, GL_FALSE, glm::value_ptr(skyWorldToLocal_));
+    glUniform3fv(loc(progSky_, "uSkyTint"), 1, glm::value_ptr(skyTint_));
+    glUniform4fv(loc(progSky_, "uSunDisc"), 1, glm::value_ptr(sunDisc_));
+    glUniform3fv(loc(progSky_, "uSunRadiance"), 1, glm::value_ptr(sunDiscRadiance_));
+    glUniform1f(loc(progSky_, "uExposure"), std::exp2(s.exposureEV));
+    glUniform1i(loc(progSky_, "uToneMapper"), int(s.toneMapper));
+    glBindTextureUnit(7, skyTex_ ? skyTex_ : whiteTex_);
+    glBindVertexArray(blitVao_);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glUseProgram(progScene_);
+
+    // Thin glass: blended, no depth writes.  The meter looks through it (luminance not written).
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
+    glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     drawInstances(scene, progScene_, false, true, viewProj);
+    glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glBindVertexArray(0);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBlitNamedFramebuffer(sceneFbo_, 0, 0, 0, vpW, vpH, 0, 0, vpW, vpH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+    // Auto-exposure: box-filter the luminance down to ~64 cells across (mean linear
+    // luminance per cell) and read that level back without stalling (fence + PBO).
+    if (meter && !meterFence_) {
+        glGenerateTextureMipmap(sceneLum_);
+        meterW_ = std::max(1, sceneW_ >> meterLevel_);
+        meterH_ = std::max(1, sceneH_ >> meterLevel_);
+        const GLsizeiptr bytes = GLsizeiptr(meterW_) * meterH_ * sizeof(float);
+        if (!meterPbo_) glCreateBuffers(1, &meterPbo_);
+        glNamedBufferData(meterPbo_, bytes, nullptr, GL_STREAM_READ);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, meterPbo_);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glGetTextureImage(sceneLum_, meterLevel_, GL_RED, GL_FLOAT, GLsizei(bytes), nullptr);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        meterFence_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
+}
+
+bool GlRasterizer::fetchMeter(std::vector<float>& cells, int& gw, int& gh) {
+    if (!meterFence_) return false;
+    const GLenum r = glClientWaitSync(meterFence_, 0, 0);
+    if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) return false;
+    glDeleteSync(meterFence_);
+    meterFence_ = nullptr;
+    gw = meterW_;
+    gh = meterH_;
+    cells.resize(size_t(gw) * gh);
+    glGetNamedBufferSubData(meterPbo_, 0, GLsizeiptr(cells.size() * sizeof(float)), cells.data());
+    return true;
+}
+
+// Sky background texture: the dome HDR resampled on the GPU (box filter) to at most
+// 2048 x 1024, clamped to the half-float range.
+void GlRasterizer::createSkyTexture(const Scene& scene) {
+    const EnvironmentLight& env = scene.env;
+    if (!env.valid || !env.image || !env.image->tex || env.image->gpuChannels != 4) return;
+    const int w = std::min(2048, env.image->width), h = std::max(1, w / 2);
+    float4* d = nullptr;
+    CUDA_CHECK(cudaMalloc(&d, size_t(w) * h * sizeof(float4)));
+    launchResampleLatLong(env.image->tex, d, w, h, nullptr);
+    std::vector<float> px(size_t(w) * h * 4);
+    CUDA_CHECK(cudaMemcpy(px.data(), d, px.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(d));
+    for (float& v : px) v = std::isfinite(v) ? std::clamp(v, 0.0f, 65000.0f) : 0.0f;
+    glCreateTextures(GL_TEXTURE_2D, 1, &skyTex_);
+    glTextureStorage2D(skyTex_, 1, GL_RGBA16F, w, h);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTextureSubImage2D(skyTex_, 0, 0, 0, w, h, GL_RGBA, GL_FLOAT, px.data());
+    glTextureParameteri(skyTex_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTextureParameteri(skyTex_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(skyTex_, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTextureParameteri(skyTex_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    texBytes_ += size_t(w) * h * 8;
+}
+
+// Offscreen scene target; (0, 0) frees it.
+void GlRasterizer::ensureSceneTarget(int width, int height) {
+    if (width == sceneW_ && height == sceneH_ && (sceneFbo_ || width == 0)) return;
+    if (sceneFbo_) glDeleteFramebuffers(1, &sceneFbo_);
+    for (GLuint* t : {&sceneColor_, &sceneLum_, &sceneDepth_})
+        if (*t) { glDeleteTextures(1, t); *t = 0; }
+    sceneFbo_ = 0;
+    sceneW_ = width;
+    sceneH_ = height;
+    if (width <= 0 || height <= 0) return;
+    // Meter level: the first mip at most kMeterCellsAcross (64) texels wide.
+    meterLevel_ = 0;
+    while ((width >> meterLevel_) > kMeterCellsAcross) ++meterLevel_;
+    glCreateTextures(GL_TEXTURE_2D, 1, &sceneColor_);
+    glTextureStorage2D(sceneColor_, 1, GL_RGBA8, width, height);
+    glCreateTextures(GL_TEXTURE_2D, 1, &sceneLum_);
+    glTextureStorage2D(sceneLum_, meterLevel_ + 1, GL_R32F, width, height);
+    glTextureParameteri(sceneLum_, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+    glCreateTextures(GL_TEXTURE_2D, 1, &sceneDepth_);
+    glTextureStorage2D(sceneDepth_, 1, GL_DEPTH_COMPONENT24, width, height);
+    glCreateFramebuffers(1, &sceneFbo_);
+    glNamedFramebufferTexture(sceneFbo_, GL_COLOR_ATTACHMENT0, sceneColor_, 0);
+    glNamedFramebufferTexture(sceneFbo_, GL_COLOR_ATTACHMENT1, sceneLum_, 0);
+    glNamedFramebufferTexture(sceneFbo_, GL_DEPTH_ATTACHMENT, sceneDepth_, 0);
+    const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glNamedFramebufferDrawBuffers(sceneFbo_, 2, bufs);
+    glNamedFramebufferReadBuffer(sceneFbo_, GL_COLOR_ATTACHMENT0);
+    if (glCheckNamedFramebufferStatus(sceneFbo_, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        std::fprintf(stderr, "GlRasterizer: scene framebuffer incomplete (%dx%d)\n", width, height);
 }
 
 // ---------------------------------------------------------------------------

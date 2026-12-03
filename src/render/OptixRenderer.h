@@ -68,6 +68,10 @@ public:
     void  resolve(const Camera& cam);      // accum -> beauty/albedo/normal
     void  denoise();                       // beauty -> denoised (requires resolve())
     void  present(uchar4* dst, const RenderSettings& s, bool preferDenoised);  // tone map -> RGBA8 (PBO)
+    // Auto-exposure meter of the image present() would show (see core/AutoExposure.h).
+    void  meter(bool preferDenoised, std::vector<float>& cells, int& gw, int& gh);
+    // Bumped whenever the displayable image changes (resolve, denoise, reset).
+    uint64_t imageVersion() const { return imageVersion_; }
 
     int      width() const { return width_; }
     int      height() const { return height_; }
@@ -121,6 +125,8 @@ private:
     bool         resolvedValid_ = false;
     uint64_t     lastRays_      = 0;
     float        lastDenoiseMs_ = 0.0f;
+    uint64_t     imageVersion_  = 0;
+    DeviceBuffer meterCells_;
 
     OptixDenoiserWrapper denoiser_;
     OptixMemoryStats     mem_;

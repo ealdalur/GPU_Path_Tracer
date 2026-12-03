@@ -23,6 +23,7 @@ __declspec(dllexport) int           AmdPowerXpressRequestHighPerformance = 1;
 #include <cuda_gl_interop.h>
 #include <cuda_runtime.h>
 
+#include "core/AutoExposure.h"
 #include "core/Camera.h"
 #include "core/CudaCheck.h"
 #include "core/RenderSettings.h"
@@ -65,6 +66,7 @@ struct CliOptions {
     int         batchSpp = -1;
     int         bounces = -1;
     float       exposure = 1e9f;
+    bool        noAutoExposure = false;
     bool        exitAfterScreenshot = false;
     bool        noVsync = false;
     TransmissionMode transmissionMode = TransmissionMode::Auto;
@@ -89,16 +91,17 @@ void printUsage() {
         "  --spp <n>              max samples per pixel (default 1024)\n"
         "  --batch <n>            batch spp (default 64)\n"
         "  --bounces <n>          max bounce depth (default 8)\n"
-        "  --exposure <ev>        exposure in EV stops (default +3)\n"
+        "  --exposure <ev>        fixed exposure in EV stops (turns auto exposure off)\n"
+        "  --no-auto-exposure     start with auto exposure off (exposure +3, or the camera's ev_exposure)\n"
         "  --screenshot <file>    save a PNG when converged (pt/live) or after a few frames (raster)\n"
         "  --exit                 quit after --screenshot\n"
         "  --usd-camera <name|n>  start from this USD camera (prim name, or index from the load summary)\n"
-        "                         and its userProperties:ev_exposure unless --exposure is given\n"
+        "                         (its userProperties:ev_exposure applies when auto exposure is off)\n"
         "  --camera ex,ey,ez,tx,ty,tz  start camera: eye and look-at target in the stage's own\n"
         "                         coordinates (as authored, e.g. Z-up for Blender exports)\n"
         "  --no-vsync             disable vsync\n"
         "  --no-denoise           start with the denoiser off (raw path-traced output)\n"
-        "  --tonemap aces|agx|linear  tone mapper (default aces)\n"
+        "  --tonemap agx|aces|linear  tone mapper (default agx)\n"
         "  --transmission auto|thin|solid  transmissive pieces: by geometry (default), always thin, always solid\n"
         "  --hide-hud             start with the HUD hidden\n"
         "  --texture-budget-mb <n> path-tracer texture VRAM budget (default: 45%% of the GPU's VRAM)\n"
@@ -130,6 +133,7 @@ bool parseCli(int argc, char** argv, CliOptions& o) {
         else if (a == "--exposure") o.exposure = float(std::atof(next("--exposure")));
         else if (a == "--screenshot") o.screenshotPath = next("--screenshot");
         else if (a == "--exit") o.exitAfterScreenshot = true;
+        else if (a == "--no-auto-exposure") o.noAutoExposure = true;
         else if (a == "--no-vsync") o.noVsync = true;
         else if (a == "--no-denoise") o.noDenoise = true;
         else if (a == "--tonemap") {
@@ -412,7 +416,11 @@ int main(int argc, char** argv) {
         if (cli.maxSpp > 0) settings.maxSpp = std::clamp(cli.maxSpp, 1, 1 << 20);
         if (cli.batchSpp > 0) settings.batchSpp = std::clamp(cli.batchSpp, 1, 256);
         if (cli.bounces > 0) settings.maxBounces = std::clamp(cli.bounces, 1, 32);
-        if (cli.exposure < 1e8f) settings.exposureEV = cli.exposure;
+        if (cli.exposure < 1e8f) {
+            settings.exposureEV   = cli.exposure;
+            settings.autoExposure = false;
+        }
+        if (cli.noAutoExposure) settings.autoExposure = false;
         settings.envRotationDeg = cli.envRotation;
         if (cli.noDenoise) settings.denoiserEnabled = settings.showDenoised = false;
         if (cli.toneMapper >= 0) settings.toneMapper = ToneMapper(cli.toneMapper);
@@ -423,7 +431,8 @@ int main(int argc, char** argv) {
         Camera camera;
         initCamera(camera, scene, settings);
         // USD cameras: the default is the stage's first camera.  A camera's ev_exposure
-        // (exporter user property) sets the exposure unless --exposure was given.
+        // (exporter user property) sets the exposure when auto exposure is off, unless
+        // --exposure was given.
         int usdCamera = scene.cameras.empty() ? -1 : 0;
         if (!cli.usdCamera.empty()) {
             usdCamera = findUsdCamera(scene, cli.usdCamera);
@@ -437,9 +446,12 @@ int main(int argc, char** argv) {
         auto selectUsdCamera = [&](int index, bool takeExposure) {
             const SceneCamera& sc = scene.cameras[size_t(index)];
             applyUsdCamera(camera, sc, scene);
-            if (takeExposure && std::isfinite(sc.exposureEV)) settings.exposureEV = sc.exposureEV;
+            if (takeExposure && !settings.autoExposure && std::isfinite(sc.exposureEV)) settings.exposureEV = sc.exposureEV;
             std::printf("Camera: %s", sc.name.c_str());
-            if (std::isfinite(sc.exposureEV)) std::printf("  (ev_exposure %+.2f EV%s)", sc.exposureEV, takeExposure ? "" : ", overridden by --exposure");
+            if (std::isfinite(sc.exposureEV))
+                std::printf("  (ev_exposure %+.2f EV%s)", sc.exposureEV,
+                            !takeExposure ? ", overridden by --exposure"
+                                          : (settings.autoExposure ? ", used when auto exposure is off" : ""));
             std::printf("\n");
         };
         // (--camera without --usd-camera is a free pose: keep the default exposure.)
@@ -475,6 +487,25 @@ int main(int argc, char** argv) {
         ToneMapper presentedTm = settings.toneMapper;
         bool       presentedDenoised = settings.showDenoised;
 
+        // Auto exposure (core/AutoExposure.h): meterKey is the metered log2 luminance of the
+        // image on screen; each frame the exposure eases towards the matching target.  The
+        // first reading applies at once (no fade-in at startup), as does every reading in
+        // scripted runs (--screenshot) so the saved image is deterministic.
+        float              meterKey = NAN;
+        bool               meterFirst = true;
+        const bool         instantExposure = !cli.screenshotPath.empty();
+        std::vector<float> meterCells;
+        uint64_t           meteredVersion  = ~uint64_t(0);
+        bool               meteredDenoised = false;
+        auto takeMeter = [&](int gw, int gh) {
+            const float key = meterCells.empty() ? NAN : meterLog2Luminance(meterCells.data(), gw, gh);
+            if (!std::isfinite(key)) return;
+            meterKey = key;
+            if (settings.autoExposure && (meterFirst || instantExposure))
+                settings.exposureEV = autoExposureTarget(key, settings.exposureCompEV);
+            meterFirst = false;
+        };
+
         bool   mouseCaptured = false, captureByRmb = false;
         int    framesInMode = 0;
         bool   screenshotRequested = false;
@@ -502,6 +533,14 @@ int main(int argc, char** argv) {
         enterMode(cli.mode);
 
         auto presentToPbo = [&]() {
+            // Meter only when the image itself changed (not on exposure-only re-presents).
+            if (optix.imageVersion() != meteredVersion || settings.showDenoised != meteredDenoised) {
+                int gw = 0, gh = 0;
+                optix.meter(settings.showDenoised, meterCells, gw, gh);
+                takeMeter(gw, gh);
+                meteredVersion  = optix.imageVersion();
+                meteredDenoised = settings.showDenoised;
+            }
             uchar4* dst = raster.mapPbo(optix.stream());
             optix.present(dst, settings, settings.showDenoised);
             raster.unmapPbo(optix.stream());
@@ -543,11 +582,15 @@ int main(int argc, char** argv) {
                             break;
                         }
                         if (hud.wantsKeyboard() && !mouseCaptured) break;
-                        // Exposure: '+' / '-' (main row or keypad), 0.25 EV per press, repeats while held.
-                        // Tone mapping only, so it never restarts path-tracer accumulation.
+                        // Exposure: '+' / '-' (main row or keypad), 0.25 EV per press, repeats while held;
+                        // in auto mode they set the exposure compensation.  Tone mapping only, so
+                        // it never restarts path-tracer accumulation.
                         if (k == SDLK_EQUALS || k == SDLK_PLUS || k == SDLK_KP_PLUS || k == SDLK_MINUS || k == SDLK_KP_MINUS) {
                             const float step = (k == SDLK_MINUS || k == SDLK_KP_MINUS) ? -0.25f : 0.25f;
-                            settings.exposureEV = std::clamp(settings.exposureEV + step, -10.0f, 10.0f);
+                            if (settings.autoExposure)
+                                settings.exposureCompEV = std::clamp(settings.exposureCompEV + step, -5.0f, 5.0f);
+                            else
+                                settings.exposureEV = std::clamp(settings.exposureEV + step, -10.0f, 10.0f);
                             break;
                         }
                         if (e.key.repeat) break;
@@ -650,9 +693,19 @@ int main(int argc, char** argv) {
             };
             auto denoiseBucket = [&]() { return optix.sampleCount() / uint32_t(std::max(settings.denoiseInterval, 1)); };
 
+            // Auto exposure: the raster meter arrives a frame late (asynchronous read-back);
+            // the path tracer's is taken in presentToPbo.
+            {
+                int gw = 0, gh = 0;
+                if (raster.fetchMeter(meterCells, gw, gh) && mode == RenderMode::Raster) takeMeter(gw, gh);
+            }
+            if (settings.autoExposure && std::isfinite(meterKey))
+                settings.exposureEV = adaptExposure(settings.exposureEV, autoExposureTarget(meterKey, settings.exposureCompEV),
+                                                    float(dt), instantExposure ? 0.0f : settings.exposureAdaptSec);
+
             if (!minimized) {
                 if (mode == RenderMode::Raster) {
-                    raster.renderScene(scene, camera, settings, fbW, fbH);
+                    raster.renderScene(scene, camera, settings, fbW, fbH, /*meter=*/true);
                 } else {
                     if (mode == RenderMode::Live) {
                         if (cameraPositionDelta(camera, accumCamera) > settings.livePosEpsilon ||
@@ -735,7 +788,9 @@ int main(int argc, char** argv) {
                         path = name;
                     }
                     std::string err;
-                    if (writeImageRGBA8(path, px.data(), fbW, fbH, true, err)) std::printf("Saved %s\n", path.c_str());
+                    if (writeImageRGBA8(path, px.data(), fbW, fbH, true, err))
+                        std::printf("Saved %s  (exposure %+.2f EV%s)\n", path.c_str(), settings.exposureEV,
+                                    settings.autoExposure ? ", auto" : "");
                     else std::fprintf(stderr, "Screenshot failed: %s\n", err.c_str());
                     if (autoShot) {
                         autoScreenshotDone = true;

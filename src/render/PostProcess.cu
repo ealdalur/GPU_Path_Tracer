@@ -97,6 +97,51 @@ __global__ void reduceKernel(const uint32_t* __restrict__ counts, int n, unsigne
     if (threadIdx.x == 0) atomicAdd(total, s[0]);
 }
 
+// One block per meter cell: mean linear luminance (Rec.709 Y) of the cell's pixels.
+__global__ void meterKernel(const float4* __restrict__ src, int w, int h, float* cells, int gw, int gh) {
+    const int cx = blockIdx.x, cy = blockIdx.y;
+    const int x0 = cx * w / gw, x1 = (cx + 1) * w / gw, y0 = cy * h / gh, y1 = (cy + 1) * h / gh;
+    const int cw = x1 - x0, n = cw * (y1 - y0);
+    float acc = 0.0f;
+    int   cnt = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float4 c = src[size_t(y0 + i / cw) * w + x0 + i % cw];
+        const float  y = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+        if (isfinite(y)) {
+            acc += fmaxf(y, 0.0f);
+            ++cnt;
+        }
+    }
+    __shared__ float sAcc[256];
+    __shared__ int   sCnt[256];
+    sAcc[threadIdx.x] = acc;
+    sCnt[threadIdx.x] = cnt;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off) {
+            sAcc[threadIdx.x] += sAcc[threadIdx.x + off];
+            sCnt[threadIdx.x] += sCnt[threadIdx.x + off];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) cells[cy * gw + cx] = sCnt[0] > 0 ? sAcc[0] / float(sCnt[0]) : -1.0f;
+}
+
+// Lat-long resample (box filter of 4 x 4 bilinear taps per output texel), row 0 = top.
+__global__ void resampleLatLongKernel(cudaTextureObject_t tex, float4* dst, int w, int h) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i) {
+            const float4 c = tex2D<float4>(tex, (x + (i + 0.5f) * 0.25f) / w, (y + (j + 0.5f) * 0.25f) / h);
+            acc.x += c.x;
+            acc.y += c.y;
+            acc.z += c.z;
+        }
+    dst[size_t(y) * w + x] = make_float4(acc.x / 16.f, acc.y / 16.f, acc.z / 16.f, 1.f);
+}
+
 int blocksFor(int n, int t) { return (n + t - 1) / t; }
 
 }  // namespace
@@ -114,6 +159,17 @@ void launchTonemap(const float4* src, uchar4* dst, int width, int height, float 
                    cudaStream_t stream) {
     const int n = width * height;
     tonemapKernel<<<blocksFor(n, 256), 256, 0, stream>>>(src, dst, n, exp2f(exposureEV), toneMapper);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launchMeterLuminance(const float4* src, int width, int height, float* cells, int gw, int gh, cudaStream_t stream) {
+    meterKernel<<<dim3(gw, gh), 256, 0, stream>>>(src, width, height, cells, gw, gh);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launchResampleLatLong(cudaTextureObject_t tex, float4* dst, int width, int height, cudaStream_t stream) {
+    const dim3 block(16, 16), grid((width + 15) / 16, (height + 15) / 16);
+    resampleLatLongKernel<<<grid, block, 0, stream>>>(tex, dst, width, height);
     CUDA_CHECK(cudaGetLastError());
 }
 

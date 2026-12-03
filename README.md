@@ -4,7 +4,7 @@ An interactive OpenUSD viewer for NVIDIA Blackwell GPUs. It combines a fast **Op
 
 | Mode | Key | What it does |
 |---|---|---|
-| 1 – OpenGL Raster *(default)* | `R` | PBR-lite shading, hemisphere ambient, one sun with 5×5 PCF shadow map. Runs at monitor refresh. |
+| 1 – OpenGL Raster *(default)* | `R` | PBR-lite shading, hemisphere ambient, one sun with 5×5 PCF shadow map, and the dome's HDR sky (plus the sun disc) as the background. Runs at monitor refresh. |
 | 2 – Progressive Path Trace | `T` | Freezes the camera and accumulates `batch_spp` samples per batch up to `max_spp`. Denoises every `denoise_spp` samples and again at the end. **Any WASD/QE key or captured mouse motion returns to Mode 1 immediately.** |
 | 3 – Live Path Trace | `L` | 1–4 spp per frame, denoised every frame. Accumulation resets when the camera moves more than the thresholds and continues while you hold still. |
 
@@ -97,12 +97,13 @@ GPU_Path_Tracer.exe path\to\house_scene.usdc
 | `--size <W>x<H>` | Window size (default 1600×900) |
 | `--mode raster\|pt\|live` | Start mode |
 | `--spp <n>` / `--batch <n>` / `--bounces <n>` | `max_spp` / `batch_spp` / max bounce depth |
-| `--exposure <ev>` | Exposure in EV (default +3) |
+| `--exposure <ev>` | Fixed exposure in EV; turns auto exposure off |
+| `--no-auto-exposure` | Start with auto exposure off (exposure +3, or the USD camera's `ev_exposure`) |
 | `--screenshot <file.png>` `--exit` | Save a PNG when converged (pt/live) or after 5 frames (raster), then quit (batch rendering) |
 | `--texture-budget-mb <n>` | Path-tracer texture VRAM budget (default: 45% of the GPU's VRAM, see §6) |
 | `--max-texture-size <n>` | Force the max texture resolution in px instead of choosing it from the budget |
 | `--transmission auto\|thin\|solid` | How transmissive pieces render: decided per piece by shape (default), always thin, always solid (see §5) |
-| `--usd-camera <name\|n>` | Start from a USD camera (prim name or index; an unknown name lists them). Its `userProperties:ev_exposure` sets the exposure unless `--exposure` is given. The HUD's **USD Camera** list switches cameras at run time |
+| `--usd-camera <name\|n>` | Start from a USD camera (prim name or index; an unknown name lists them). Its `userProperties:ev_exposure` sets the exposure when auto exposure is off (unless `--exposure` is given). The HUD's **USD Camera** list switches cameras at run time |
 | `--tonemap agx\|aces\|linear` | Tone mapper (default AgX) |
 | `--camera ex,ey,ez,tx,ty,tz` | Start camera: eye position and look-at target in the stage's own coordinates (as authored, e.g. Z-up), overriding the USD camera |
 | `--no-denoise` | Start with the denoiser off (raw path-traced output) |
@@ -127,11 +128,11 @@ Set `GPT_USD_DEBUG=1` to print the prim tree, light parameters and so on while l
 | Mouse wheel / `Shift` | Fly-speed multiplier / ×4 boost |
 | `T`, `L`, `R` | Progressive, Live (toggle), Raster |
 | `F1` / `H` | Toggle the HUD |
-| `+` / `-` (main row or keypad) | Exposure ±0.25 EV per press, repeats while held (tone mapping only, no re-trace) |
+| `+` / `-` (main row or keypad) | Exposure ±0.25 EV per press (exposure compensation when auto exposure is on), repeats while held (tone mapping only, no re-trace) |
 | `F12` | Screenshot (`screenshot_<time>.png`) |
 | `Esc` | Quit |
 
-The HUD exposes `max_spp` (16–16384), `batch_spp` (1–256), `denoise_spp` (16–1024) with **Denoise Now** and **Show Denoised vs. Raw**, exposure (−10…+10 EV, applied in the tone-map kernel without re-tracing), AgX (default) / ACES / linear tone mapping, max bounces (2–16), firefly clamp, the Live-mode position and rotation thresholds, dome intensity and rotation, and a launch-time budget. Telemetry shows a VRAM bar plus an ImPlot graph of Mrays/s and frame/batch time.
+The HUD exposes `max_spp` (16–16384), `batch_spp` (1–256), `denoise_spp` (16–1024) with **Denoise Now** and **Show Denoised vs. Raw**, auto exposure (on by default) with exposure compensation (±5 EV) and adaptation time, or a manual exposure (−10…+10 EV); either way it is applied in the tone-map kernel without re-tracing, AgX (default) / ACES / linear tone mapping, max bounces (2–16), firefly clamp, the Live-mode position and rotation thresholds, dome intensity and rotation, and a launch-time budget. Telemetry shows a VRAM bar plus an ImPlot graph of Mrays/s and frame/batch time.
 
 ### A test scene
 
@@ -224,14 +225,14 @@ In VS Code, **F5** launches the same scene (see `.vscode/launch.json`).
 
 ```
 src/main.cpp                     Optimus exports, Blackwell device pick, SDL3/GL 4.6, interop check, state machine
-src/core/                        Camera, RenderSettings, CUDA/OptiX error macros
+src/core/                        Camera, RenderSettings, auto-exposure metering, CUDA/OptiX error macros
 src/scene/UsdLoader.*            TinyUSDZ stage + composition, Tydra meshes/materials, UsdLux, instancing
 src/scene/ImageLoader.*          OpenImageIO -> pinned staging -> cudaArray / cudaTextureObject_t
 src/scene/EnvironmentCdf.cu      GPU 2D marginal/conditional CDF, sun & sky statistics, procedural sky
 src/render/OptixRenderer.*       context, OptiX-IR/PTX module, pipeline, SBT, compacted GAS + IAS, launches
 src/render/OptixDenoiserWrapper.* AI denoiser (albedo + normal guides, automatic tiling)
-src/render/PostProcess.cu        AOV resolve, exposure + ACES/AgX tone mapping, ray-count reduction
-src/render/GlRasterizer.*        GL 4.6 navigation renderer, shadow map, PBO interop + blit
+src/render/PostProcess.cu        AOV resolve, exposure + ACES/AgX tone mapping, exposure meter, ray-count reduction
+src/render/GlRasterizer.*        GL 4.6 navigation renderer, shadow map, HDR sky background, exposure meter, PBO interop + blit
 src/shaders/pathtracer.cu        raygen / closest-hit / any-hit / miss programs
 src/shaders/Bsdf.h               principled BSDF (Lambert + GGX VNDF + clearcoat + thin / solid, smooth / rough transmission)
 src/ui/HudOverlay.*              Dear ImGui + ImPlot HUD
@@ -263,6 +264,8 @@ Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR 
 **Loading screen.** The scene loads on a worker thread while the window's thread keeps handling window messages, so Windows never marks the window "Not Responding". It draws a progress bar with the current stage ("Parsing the USD file", "Converting meshes and materials (Tydra)", "Decoding and uploading textures", ...), the item being worked on (crate section, prim *n* / *N* and its path, texture file, mesh) and the elapsed time. The window title shows the percentage too. Each stage's share of the bar comes from measured timings of a large Blender export, so the bar moves roughly in proportion to time. The OptiX setup and BVH build also run on the worker. Only the OpenGL preview upload (about 0.3 s) runs on the window thread. Closing the window or pressing Esc during the load quits immediately.
 
 **Tone mapping.** *AgX* (the default) compresses highlights in a log encoding and lets very bright colours desaturate towards white, as film and cameras do, so sunlit walls and skies keep their hue. *ACES* (Stephen Hill's fit of the ACES RRT + sRGB ODT) has more contrast and saturation, but bright saturated colours shift hue (orange skin turns yellow, blue skies cyan). *Linear* only clamps.
+
+**Auto exposure.** On by default, it adapts the exposure to the view like a camera or the eye. Each image is reduced on the GPU to a grid of about 64 cells across, each holding the mean linear luminance of its pixels before exposure. Averaging linear values keeps a noisy path-traced image unbiased. The path tracer meters the image on screen (raw or denoised) with a small CUDA kernel, only when it changes. The OpenGL preview writes luminance to a second render target, box-filters it down with mipmaps and reads it back asynchronously (one frame late, no stall). The cells are then weighted towards the centre, the darkest and brightest 10% are ignored (so a sun disc, a lamp or a black corner can't swing it), and the remaining log-average is placed on mid-grey (18%), plus the **Exposure Comp.** offset. The exposure eases towards that target with the **Adaptation** time constant (0.7 s by default), twice as slowly towards a darker view, as eyes adapt to the dark more slowly. The first reading applies at once, so there's no fade-in at startup, and scripted `--screenshot` runs apply every reading at once, so the saved image doesn't depend on timing. The preview and the path tracer light the scene differently, so each meters its own image, and switching modes re-adapts briefly. Turning auto exposure off keeps the current exposure. Windowless rooms are brightened all the way to mid-grey, as a phone camera would. Use a negative compensation or manual exposure to keep them dark.
 
 **Warnings.** Repeated USD/Tydra warnings are collapsed into one line each with a count; at most 25 distinct warnings are printed.
 

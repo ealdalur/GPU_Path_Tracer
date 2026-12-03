@@ -31,8 +31,11 @@ struct RenderSettings {
     float liveRotEpsilon = 0.05f;   // degrees
 
     // --- Display ------------------------------------------------------------
-    float      exposureEV = 3.0f;   // -10 .. +10
+    float      exposureEV = 3.0f;   // -10 .. +10 (the applied exposure; driven by the meter in auto mode)
     ToneMapper toneMapper = ToneMapper::AgX;
+    bool       autoExposure     = true;   // meter the view and adapt exposureEV
+    float      exposureCompEV   = 0.0f;   // auto mode: offset from mid-grey, -5 .. +5
+    float      exposureAdaptSec = 0.7f;   // auto mode: adaptation time constant (x2 towards dark)
 
     // --- Environment --------------------------------------------------------
     float envIntensityScale = 1.0f;

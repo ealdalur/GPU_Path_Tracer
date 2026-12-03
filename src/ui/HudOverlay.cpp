@@ -189,7 +189,20 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
 
     // ---- Display ---------------------------------------------------------------------
     if (ImGui::CollapsingHeader("Display", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::SliderFloat("Exposure (EV)", &s.exposureEV, -10.0f, 10.0f, "%+.2f");
+        ImGui::Checkbox("Auto Exposure", &s.autoExposure);
+        ImGui::SetItemTooltip("Meters the view (centre-weighted, ignoring the darkest and brightest 10%%)\n"
+                              "and adapts the exposure like a camera or the eye. Turning it off keeps\n"
+                              "the current exposure.");
+        if (s.autoExposure) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%+.2f EV", s.exposureEV);
+            ImGui::SliderFloat("Exposure Comp. (EV)", &s.exposureCompEV, -5.0f, 5.0f, "%+.2f");
+            ImGui::SetItemTooltip("Brighter (+) or darker (-) than mid-grey. Keys + / - adjust it too.");
+            ImGui::SliderFloat("Adaptation (s)", &s.exposureAdaptSec, 0.05f, 5.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SetItemTooltip("Time constant towards a brighter view; adapting to a darker view takes twice as long.");
+        } else {
+            ImGui::SliderFloat("Exposure (EV)", &s.exposureEV, -10.0f, 10.0f, "%+.2f");
+        }
         const char* tms[] = {"ACES Filmic", "AgX", "Linear (clamp)"};
         int tm = int(s.toneMapper);
         if (ImGui::Combo("Tone Mapper", &tm, tms, 3)) s.toneMapper = ToneMapper(tm);

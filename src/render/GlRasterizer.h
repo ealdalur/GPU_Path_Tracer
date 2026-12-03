@@ -34,7 +34,14 @@ public:
     // Sun & ambient derived from the scene lights (call when env rotation/intensity changes).
     void updateLighting(const Scene& scene, const RenderSettings& s);
 
-    void renderScene(const Scene& scene, const Camera& cam, const RenderSettings& s, int vpWidth, int vpHeight);
+    // Draws into an offscreen target (colour + pre-exposure luminance) and blits the colour
+    // to the default framebuffer.  If meter, the luminance is reduced to an auto-exposure
+    // grid and read back asynchronously (see fetchMeter).
+    void renderScene(const Scene& scene, const Camera& cam, const RenderSettings& s, int vpWidth, int vpHeight,
+                     bool meter = false);
+    // Latest auto-exposure grid (mean linear luminance per cell) once the GPU has finished
+    // it, usually one frame after renderScene.  Returns false if none is ready.
+    bool fetchMeter(std::vector<float>& cells, int& gw, int& gh);
 
     // ---- Interop display (path tracer output) ----------------------------------
     void    resizeDisplay(int width, int height);  // PBO + texture at render resolution
@@ -57,6 +64,8 @@ private:
     };
 
     void   createShadowMap(int size);
+    void   ensureSceneTarget(int width, int height);
+    void   createSkyTexture(const Scene& scene);
     void   renderShadowPass(const Scene& scene);
     void   drawInstances(const Scene& scene, GLuint program, bool shadowPass, bool glassPass, const glm::mat4& viewProj);
     void   bindMaterial(const Scene& scene, const Material& m, GLuint program, bool shadowPass);
@@ -70,7 +79,7 @@ private:
     };
     const MaterialUniforms& uniformsFor(GLuint program) const { return program == progShadow_ ? shadowU_ : sceneU_; }
 
-    GLuint progScene_ = 0, progShadow_ = 0, progBlit_ = 0, blitVao_ = 0;
+    GLuint progScene_ = 0, progShadow_ = 0, progBlit_ = 0, progSky_ = 0, blitVao_ = 0;
     MaterialUniforms sceneU_, shadowU_;
     std::vector<GlMesh> meshes_;
     std::vector<GLuint> textures_;
@@ -84,10 +93,24 @@ private:
     glm::vec3 sunDir_{0.3f, 0.8f, 0.2f}, sunIrradiance_{3.0f}, skyColor_{0.6f}, groundColor_{0.2f};
     bool      shadowDirty_ = true;
 
+    // Sky background (dome HDR resampled to <= 2048 x 1024 RGBA16F, + DistantLight disc)
+    GLuint    skyTex_ = 0;
+    glm::mat3 skyWorldToLocal_{1.0f};
+    glm::vec3 skyTint_{0.0f};         // 0 = no visible dome
+    glm::vec4 sunDisc_{0, 1, 0, 2};   // direction, cos(half angle); w > 1 = no disc
+    glm::vec3 sunDiscRadiance_{0.0f};
+
     // Interop
     GLuint pbo_ = 0, dispTex_ = 0;
     int    dispW_ = 0, dispH_ = 0;
     cudaGraphicsResource* pboRes_ = nullptr;
+
+    // Offscreen scene target: RGBA8 colour, R32F luminance (mipmapped, for the meter), depth
+    GLuint sceneFbo_ = 0, sceneColor_ = 0, sceneLum_ = 0, sceneDepth_ = 0;
+    int    sceneW_ = 0, sceneH_ = 0, meterLevel_ = 0;
+    GLuint meterPbo_ = 0;
+    GLsync meterFence_ = nullptr;
+    int    meterW_ = 0, meterH_ = 0;  // size of the pending read-back
 
     int drawCalls_ = 0;
 };

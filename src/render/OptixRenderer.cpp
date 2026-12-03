@@ -1,5 +1,6 @@
 #include "render/OptixRenderer.h"
 
+#include "core/AutoExposure.h"
 #include "core/OptixCheck.h"
 #include "render/PostProcess.h"
 
@@ -656,6 +657,7 @@ void OptixRenderer::resetAccumulation() {
     denoisedValid_ = false;
     denoisedSpp_   = 0;
     resolvedValid_ = false;
+    ++imageVersion_;
 }
 
 float OptixRenderer::trace(const Camera& cam, const RenderSettings& s, int spp) {
@@ -703,6 +705,7 @@ void OptixRenderer::resolve(const Camera& cam) {
                   albedo_.as<float4>(), normal_.as<float4>(), width_, height_, denoiser_.wantsCameraSpaceNormals(),
                   toF3(R), toF3(U), toF3(F), stream_);
     resolvedValid_ = true;
+    ++imageVersion_;
 }
 
 void OptixRenderer::denoise() {
@@ -715,12 +718,27 @@ void OptixRenderer::denoise() {
     CUDA_CHECK(cudaEventElapsedTime(&lastDenoiseMs_, evStart_, evStop_));
     denoisedValid_ = true;
     denoisedSpp_   = sampleCount_;
+    ++imageVersion_;
 }
 
 void OptixRenderer::present(uchar4* dst, const RenderSettings& s, bool preferDenoised) {
     if (!dst || sampleCount_ == 0) return;
     const float4* src = (preferDenoised && denoisedValid_) ? denoised_.as<float4>() : beauty_.as<float4>();
     launchTonemap(src, dst, width_, height_, s.exposureEV, int(s.toneMapper), stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void OptixRenderer::meter(bool preferDenoised, std::vector<float>& cells, int& gw, int& gh) {
+    cells.clear();
+    gw = gh = 0;
+    if (sampleCount_ == 0 || width_ <= 0 || height_ <= 0) return;
+    const float4* src = (preferDenoised && denoisedValid_) ? denoised_.as<float4>() : beauty_.as<float4>();
+    meterGridSize(width_, height_, gw, gh);
+    const size_t n = size_t(gw) * gh;
+    if (meterCells_.bytes < n * sizeof(float)) meterCells_.alloc(n * sizeof(float));
+    launchMeterLuminance(src, width_, height_, meterCells_.as<float>(), gw, gh, stream_);
+    cells.resize(n);
+    CUDA_CHECK(cudaMemcpyAsync(cells.data(), meterCells_.as<float>(), n * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
