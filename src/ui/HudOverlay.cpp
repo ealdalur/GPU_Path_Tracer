@@ -122,7 +122,10 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
 
     ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430, 0), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("GPU Path Tracer  [F1/H]", &visible, ImGuiWindowFlags_None)) {
+    // NoFocusOnAppearing: the window would otherwise take keyboard focus at startup (and
+    // when re-shown with F1/H), and with keyboard navigation enabled that captures the
+    // keyboard, so WASD/arrows would do nothing until the user clicked the view.
+    if (!ImGui::Begin("GPU Path Tracer  [F1/H]", &visible, ImGuiWindowFlags_NoFocusOnAppearing)) {
         ImGui::End();
         return a;
     }
