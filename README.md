@@ -101,13 +101,18 @@ GPU_Path_Tracer.exe path\to\house_scene.usdc
 | `--screenshot <file.png>` `--exit` | Save a PNG when converged (pt/live) or after 5 frames (raster), then quit (batch rendering) |
 | `--texture-budget-mb <n>` | Path-tracer texture VRAM budget (default: 45% of the GPU's VRAM, see §6) |
 | `--max-texture-size <n>` | Force the max texture resolution in px instead of choosing it from the budget |
-| `--glass auto\|thin\|solid` | How glass-named objects render: decided per piece by shape (default), always thin, always solid (see §5) |
-| `--no-vsync`, `--hide-hud`, `--no-glass-by-name` | |
+| `--transmission auto\|thin\|solid` | How transmissive pieces render: decided per piece by shape (default), always thin, always solid (see §5) |
+| `--usd-camera <name\|n>` | Start from a USD camera (prim name or index; an unknown name lists them). Its `userProperties:ev_exposure` sets the exposure unless `--exposure` is given. The HUD's **USD Camera** list switches cameras at run time |
+| `--tonemap aces\|agx\|linear` | Tone mapper (default ACES) |
+| `--camera ex,ey,ez,tx,ty,tz` | Start camera: eye position and look-at target in the stage's own coordinates (as authored, e.g. Z-up), overriding the USD camera |
+| `--no-denoise` | Start with the denoiser off (raw path-traced output) |
+| `--no-vsync`, `--hide-hud` | |
 
 Example offline render:
 
 ```bat
 GPU_Path_Tracer.exe house.usdc --mode pt --spp 2048 --size 1920x1080 --screenshot render.png --exit
+GPU_Path_Tracer.exe house.usdc --mode pt --spp 1024 --camera 6,11,1.5,7.6,13.7,1.3 --screenshot kitchen.png --exit
 ```
 
 Set `GPT_USD_DEBUG=1` to print the prim tree, light parameters and so on while loading.
@@ -130,7 +135,7 @@ The HUD exposes `max_spp` (16–16384), `batch_spp` (1–256), `denoise_spp` (16
 ### A test scene
 
 `tools/make_test_scene.py` generates `assets/test_house/house.usdc` (and a `.usda` copy). This is a small Z-up "Blender-style" room:
-* a window with thin glass, a textured floor (sRGB albedo and raw roughness), crates, a gold metal sphere and an emissive ceiling panel
+* a window with thin glass, a free-standing frosted glass screen in the sun beam, a sheer linen curtain over part of it (rough thin transmission: sunlight diffuses through it), a textured floor (sRGB albedo and raw roughness), crates, a gold metal sphere and an emissive ceiling panel
 * a table holding two classic test scenes at real size (55.5 cm), each with its own small ceiling light. Their openings face the back wall, away from the window.
   * **the Cornell box:** red and green walls, a short block and a tall block
   * **Henrik Wann Jensen's photon-mapping box:** a mirror sphere and a glass sphere
@@ -172,7 +177,7 @@ It takes a few seconds and creates:
 assets/test_house/house.usdc          binary USD (what the app loads)
 assets/test_house/house.usda          the same stage as readable text
 assets/test_house/textures/sky.exr    32-bit float HDR sky with a bright sun
-assets/test_house/textures/*.png      floor albedo / roughness, fence opacity
+assets/test_house/textures/*.png      floor albedo / roughness
 ```
 
 Re-running it overwrites these files. To write them elsewhere, pass a folder: `tools\make_test_scene.py D:\scenes\test_house`.
@@ -189,22 +194,26 @@ In VS Code, **F5** launches the same scene (see `.vscode/launch.json`).
 
 *File → Export → Universal Scene Description (.usdc)*: enable **Materials** (UsdPreviewSurface), **UV Maps**, **Normals** and **Export Textures** (relative `./textures/`). Export the World as a dome light, or pass `--env sky.exr`. Enable **Instancing** to keep linked duplicates as shared BLAS.
 
-* **Glass:** UsdPreviewSurface has no transmission input, and Blender does not export one, so glass is recognised from the material and the geometry. There are two kinds:
-  * **Thin glass** lets light pass straight through, so sunlight reaches rooms through windows cheaply.
-  * **Solid glass** refracts light with Fresnel reflection and total internal reflection. It's what glass objects such as wine glasses (including the solid stem), bottles, lenses and glass balls need.
+* **Opacity and transmission:** UsdPreviewSurface has no transmission input, so `opacity` carries it. Material and object names are never looked at; only the material values and the geometry decide:
 
-  Material names are split into whole words (`Neighbor_WinGlass` becomes *neighbor / win / glass*, `WineGlass` becomes *wine / glass*), and the rules are applied in this order:
-
-  | Material | Rendered as |
+  | `opacity` input | Rendered as |
   |---|---|
-  | Opacity texture, or `opacityThreshold > 0` | alpha cut-out (leaves, fences, decals) |
-  | Name word `window`, `win`, `windshield`, `windscreen` or `glazing` | thin glass |
-  | Name word `glass` or `crystal` | decided **per connected piece of geometry**: pieces thinner than 4% of their width (panes, shower panels, shelves) are thin; pieces with volume are solid |
-  | Any other material with constant `opacity < 1` (light bulbs, water surfaces) | thin glass, transmission = 1 − opacity |
+  | A texture whose values vary across the image, with `opacityThreshold > 0` | hard alpha cut-out at the threshold (leaves, fences, decals) |
+  | A texture whose values vary, with `opacityThreshold = 0` | stochastic alpha: the ray passes straight through with probability 1 − α; shadows are attenuated by 1 − α |
+  | A constant below `opacityThreshold` | fully cut away |
+  | A constant `< 1` (a scalar, or a texture whose values are all the same, e.g. a 4×4 RGBA "glass" texture) | **transmission** = 1 − opacity: a dielectric with the material's `ior`, `roughness` and base colour as the tint |
+  | 1 | opaque |
 
-  The load summary reports how many glass pieces became solid and thin. `GPT_USD_DEBUG=1` lists every piece with its material, thickness ratio and decision. Override the shape decision with `--glass thin` or `--glass solid`.
-  * Solid glass casts real shadows. Light coming *through* it (caustics) is found only by random light paths, so it converges more slowly.
-  * A glass object modelled as a single open surface (no wall thickness) is treated as a filled solid.
+  Transmission is then decided **per connected piece of geometry** (welded vertices):
+  * **Thin** (an open surface, or a closed one thinner than 4% of its width: window panes, shower panels, curtains, shelves). Smooth thin pieces let light pass straight through, so sunlight reaches rooms through windows cheaply. Rough thin pieces (roughness ≳ 0.1: curtains, frosted panes) scatter light diffusely through the sheet.
+    * A thin piece that is **closed and consistently wound** (a pane modelled as a 6 mm box) is one sheet, not two: it is evaluated on the entry face only and the exit face is a no-op, for camera, bounce and shadow rays alike. Closed pieces with negative signed volume (inside-out) get their winding flipped on load.
+    * Shadow rays pass through clear and **frosted** sheets (roughness ≤ 0.5), attenuated once per pane, so NEE finds the sun through a frosted window. Diffusing sheets (roughness > 0.5, e.g. a curtain) block shadow rays; their light arrives through the BSDF.
+  * **Solid** (a closed piece with volume: wine glasses including the stem, bottles, lenses, glass balls). It refracts with Fresnel reflection and total internal reflection, smooth or rough (frosted).
+
+  The load summary reports how many pieces became solid and thin, and how many materials use alpha. `GPT_USD_DEBUG=1` lists every transmissive piece with its material, thickness ratio and decision. Override the shape decision with `--transmission thin` or `--transmission solid`.
+  * Solid pieces cast real shadows, as do rough thin ones (their light arrives through the BSDF instead). Light coming *through* them (caustics, a backlit curtain) is found only by random light paths, so it converges more slowly.
+  * A glass object modelled as a single open surface (no wall thickness) renders as a thin sheet.
+  * Textures are read with straight (unassociated) alpha, as UsdUVTexture defines, so an RGBA texture's colour is never darkened by its own alpha.
 * **Up axis:** Z-up stages are converted to Y-up on load.
 * **Dome orientation:** the code follows the USD/Hydra lat-long convention (+Y pole, u = 0.5 → +Z) together with the light's transform. If the sun lands in the wrong place, use **Dome Rotation** in the HUD or `--env-rotation`.
 
@@ -223,7 +232,7 @@ src/render/OptixDenoiserWrapper.* AI denoiser (albedo + normal guides, automatic
 src/render/PostProcess.cu        AOV resolve, exposure + ACES/AgX tone mapping, ray-count reduction
 src/render/GlRasterizer.*        GL 4.6 navigation renderer, shadow map, PBO interop + blit
 src/shaders/pathtracer.cu        raygen / closest-hit / any-hit / miss programs
-src/shaders/Bsdf.h               principled BSDF (Lambert + GGX VNDF + clearcoat + thin and solid glass)
+src/shaders/Bsdf.h               principled BSDF (Lambert + GGX VNDF + clearcoat + thin / solid, smooth / rough transmission)
 src/ui/HudOverlay.*              Dear ImGui + ImPlot HUD
 ```
 
@@ -255,11 +264,13 @@ Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR 
 **Light transport.**
 * *Next-event estimation:* the dome is importance-sampled through a luminance·sinθ 2D CDF built on the GPU, so shadow rays concentrate on the solar disc. Distant lights (cone sampling) and emissive triangles (chosen by a power CDF) are also sampled.
 * *MIS:* NEE and BSDF sampling are combined with the power heuristic at every non-delta vertex, including exact env and triangle-light pdfs on BSDF hits.
-* *Thin glass:* transmission is treated as **null scattering**: direction, MIS pdf and the last scattering vertex are carried through the window. Sunlight reaching the room through NEE (any-hit transmittance) is therefore never double counted by BSDF paths.
-* *Solid glass:* a smooth dielectric. Fresnel picks mirror reflection or Snell refraction; `eta` comes from whether the ray hit the front face (entering) or back face (leaving); total internal reflection is included. Radiance is scaled by (n<sub>i</sub>/n<sub>t</sub>)² across each interface, which cancels when the ray leaves again. Solid glass is opaque to shadow rays. Delta glass interactions have their own budget of 24 per path, so wine glasses and glass inside glass don't use up the diffuse bounce limit.
+* *Smooth thin transmission:* treated as **null scattering**: direction, MIS pdf and the last scattering vertex are carried through the window. Sunlight reaching the room through NEE (any-hit transmittance) is therefore never double counted by BSDF paths.
+* *Frosted sheets and NEE:* a shadow ray through a frosted sheet ignores the few degrees of blur the sheet adds. That approximation is used only for the receiver's wide lobes (diffuse, or GGX roughness ≥ 0.5): the NEE sample is weighted by those lobes' share of the BSDF pdf, and a BSDF sample from a wide lobe that then scatters through the sheet doesn't collect the lights behind it. Glossy lobes take the exact route through the sheet's own BSDF, so a polished floor still reflects the frosted glow. In the test scene this removes the fireflies behind the sunlit frosted screen at the cost of a slightly sharper sun patch (≤ 16% locally, 0.1% overall).
+* *Rough thin transmission:* the GGX reflection lobe mirrored through the sheet, weighted by (1 − F) and tinted by the base colour. It's a real (non-delta) scattering event with MIS, and NEE also samples lights on the far side of the sheet.
+* *Solid transmission:* a dielectric. Smooth: Fresnel picks mirror reflection or Snell refraction. Rough: a GGX visible normal is sampled, then Fresnel reflection or microfacet refraction (Walter et al. 2007); `eta` comes from whether the ray hit the front face (entering) or back face (leaving); total internal reflection is included. Radiance is scaled by (n<sub>i</sub>/n<sub>t</sub>)² across each interface, which cancels when the ray leaves again. Solid pieces are opaque to shadow rays. Delta and refraction events have their own budget of 24 per path, so wine glasses and glass inside glass don't use up the diffuse bounce limit.
 * Russian roulette starts at bounce 3. The firefly clamp only affects indirect contributions.
 
-**Denoiser.** The OptiX denoiser runs with albedo and normal guides averaged over all jittered samples (first non-glass hit). On OptiX 9 the deprecated `OPTIX_DENOISER_MODEL_KIND_HDR` maps to `AOV`, which takes world-space normals. On OptiX 8.1 HDR is used with camera-space normals. If state plus scratch would not fit into free VRAM minus 512 MB, `optixUtilDenoiserInvokeTiled` runs automatically, with whole-image intensity and average colour.
+**Denoiser.** The OptiX denoiser runs with albedo and normal guides averaged over all jittered samples (taken from the first surface that is neither clear glass nor a mirror-like metal: through those the guides use the surface seen in / through them, tinted by their colour, so reflections and refractions keep their edges). On OptiX 9 the deprecated `OPTIX_DENOISER_MODEL_KIND_HDR` maps to `AOV`, which takes world-space normals. On OptiX 8.1 HDR is used with camera-space normals. If state plus scratch would not fit into free VRAM minus 512 MB, `optixUtilDenoiserInvokeTiled` runs automatically, with whole-image intensity and average colour.
 
 **TDR safety and responsiveness.** A batch is split into adaptively sized `optixLaunch`es, each at most `launchBudgetMs` long (default 40 ms). Input is polled between launches, so navigation aborts a batch within one launch.
 
@@ -275,7 +286,7 @@ Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR 
 **Known limitations**
 * Only Dome, Distant and emissive-mesh lights are supported; Sphere, Rect and Disk lights are ignored.
 * Textures always wrap (repeat) and have no mip-maps in the path tracer.
-* Glass (thin and solid) is perfectly smooth, so roughness is ignored and frosted glass renders clear. Coloured solid glass is tinted per interface by its base colour (no volume absorption), and nested media (liquid inside a glass) assume air on the other side of each surface.
+* Light through frosted glass reaching diffuse surfaces is not blurred (see *Frosted sheets and NEE*). Coloured solid glass is tinted per interface by its base colour (no volume absorption), and nested media (liquid inside a glass) assume air on the other side of each surface.
 * For files that need composition (references, payloads, sublayers, variants), TinyUSDZ v0.9.1 drops PointInstancer prototypes.
 * Only the first UsdGeomCamera is used, and the first dome / distant light.
 * The tiled-denoiser path is selected automatically but was not triggered in testing (the test scene fits in VRAM).

@@ -112,6 +112,19 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
         ImGui::TextDisabled("Raster: %d draw calls   |   T = progressive, L = live", st.rasterDrawCalls);
     }
 
+    // ---- USD cameras ----------------------------------------------------------------
+    if (st.cameraNames && !st.cameraNames->empty()) {
+        const auto& names = *st.cameraNames;
+        const char* current = st.cameraIndex >= 0 ? names[size_t(st.cameraIndex)].c_str() : "-";
+        if (ImGui::BeginCombo("USD Camera", current)) {
+            for (int i = 0; i < int(names.size()); ++i) {
+                if (ImGui::Selectable(names[size_t(i)].c_str(), i == st.cameraIndex)) a.cameraSelected = i;
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("Jump to a camera from the stage (and its ev_exposure, if authored).");
+    }
+
     // ---- Path tracing -----------------------------------------------------------
     if (ImGui::CollapsingHeader("Path Tracing", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (sliderIntLog("Max Rays Per Pixel (max_spp)", &s.maxSpp, 16, 16384)) {}

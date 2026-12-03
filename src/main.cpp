@@ -33,6 +33,7 @@ __declspec(dllexport) int           AmdPowerXpressRequestHighPerformance = 1;
 #include "ui/HudOverlay.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -63,12 +64,16 @@ struct CliOptions {
     float       exposure = 1e9f;
     bool        exitAfterScreenshot = false;
     bool        noVsync = false;
-    bool        noGlassByName = false;
-    GlassMode   glassMode = GlassMode::Auto;
+    TransmissionMode transmissionMode = TransmissionMode::Auto;
     bool        hideHud = false;
     int         textureBudgetMB = 0;
     int         maxTextureSize = 0;
     float       envRotation = 0.0f;
+    bool        noDenoise = false;
+    int         toneMapper = -1;    // --tonemap: -1 = default
+    std::string usdCamera;          // --usd-camera: name (or index) of a USD camera
+    bool        hasCamera = false;  // --camera: eye + target in stage coordinates
+    float       camera[6] = {};
 };
 
 void printUsage() {
@@ -84,9 +89,14 @@ void printUsage() {
         "  --exposure <ev>        exposure in EV stops (default +3)\n"
         "  --screenshot <file>    save a PNG when converged (pt/live) or after a few frames (raster)\n"
         "  --exit                 quit after --screenshot\n"
+        "  --usd-camera <name|n>  start from this USD camera (prim name, or index from the load summary)\n"
+        "                         and its userProperties:ev_exposure unless --exposure is given\n"
+        "  --camera ex,ey,ez,tx,ty,tz  start camera: eye and look-at target in the stage's own\n"
+        "                         coordinates (as authored, e.g. Z-up for Blender exports)\n"
         "  --no-vsync             disable vsync\n"
-        "  --no-glass-by-name     don't detect glass from material names (window/glass/crystal)\n"
-        "  --glass auto|thin|solid  glass-named objects: by shape (default), always thin, always solid\n"
+        "  --no-denoise           start with the denoiser off (raw path-traced output)\n"
+        "  --tonemap aces|agx|linear  tone mapper (default aces)\n"
+        "  --transmission auto|thin|solid  transmissive pieces: by geometry (default), always thin, always solid\n"
         "  --hide-hud             start with the HUD hidden\n"
         "  --texture-budget-mb <n> path-tracer texture VRAM budget (default: 45%% of the GPU's VRAM)\n"
         "  --max-texture-size <n> force the max texture resolution in px (default: chosen from the budget)\n");
@@ -118,13 +128,30 @@ bool parseCli(int argc, char** argv, CliOptions& o) {
         else if (a == "--screenshot") o.screenshotPath = next("--screenshot");
         else if (a == "--exit") o.exitAfterScreenshot = true;
         else if (a == "--no-vsync") o.noVsync = true;
-        else if (a == "--no-glass-by-name") o.noGlassByName = true;
-        else if (a == "--glass") {
-            const std::string g = next("--glass");
-            if (g == "auto") o.glassMode = GlassMode::Auto;
-            else if (g == "thin") o.glassMode = GlassMode::Thin;
-            else if (g == "solid") o.glassMode = GlassMode::Solid;
-            else { std::fprintf(stderr, "--glass must be auto, thin or solid\n"); return false; }
+        else if (a == "--no-denoise") o.noDenoise = true;
+        else if (a == "--tonemap") {
+            const std::string t = next("--tonemap");
+            if (t == "aces") o.toneMapper = int(ToneMapper::ACES);
+            else if (t == "agx") o.toneMapper = int(ToneMapper::AgX);
+            else if (t == "linear") o.toneMapper = int(ToneMapper::Linear);
+            else { std::fprintf(stderr, "--tonemap must be aces, agx or linear\n"); return false; }
+        }
+        else if (a == "--usd-camera") o.usdCamera = next("--usd-camera");
+        else if (a == "--camera") {
+            const char* v = next("--camera");
+            if (std::sscanf(v, "%f,%f,%f,%f,%f,%f", &o.camera[0], &o.camera[1], &o.camera[2], &o.camera[3],
+                            &o.camera[4], &o.camera[5]) != 6) {
+                std::fprintf(stderr, "--camera expects ex,ey,ez,tx,ty,tz\n");
+                return false;
+            }
+            o.hasCamera = true;
+        }
+        else if (a == "--transmission") {
+            const std::string g = next("--transmission");
+            if (g == "auto") o.transmissionMode = TransmissionMode::Auto;
+            else if (g == "thin") o.transmissionMode = TransmissionMode::Thin;
+            else if (g == "solid") o.transmissionMode = TransmissionMode::Solid;
+            else { std::fprintf(stderr, "--transmission must be auto, thin or solid\n"); return false; }
         }
         else if (a == "--hide-hud") o.hideHud = true;
         else if (a == "--texture-budget-mb") o.textureBudgetMB = std::max(0, std::atoi(next("--texture-budget-mb")));
@@ -194,6 +221,31 @@ std::string modeName(RenderMode m) {
     return "?";
 }
 
+void applyUsdCamera(Camera& cam, const SceneCamera& sc, const Scene& scene) {
+    const float r = std::max(scene.radius(), 1e-3f);
+    cam.position  = sc.position;
+    cam.lookAlong(sc.forward);
+    cam.vfovDeg   = sc.vfovDeg;
+    cam.nearPlane = std::max(sc.nearPlane, r * 1e-5f);
+    cam.farPlane  = std::max(sc.farPlane, r * 4.0f);
+}
+
+// USD camera by prim name (exact, then case-insensitive) or by index; -1 if not found.
+int findUsdCamera(const Scene& scene, const std::string& key) {
+    auto lower = [](std::string v) {
+        for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+        return v;
+    };
+    for (size_t i = 0; i < scene.cameras.size(); ++i)
+        if (scene.cameras[i].name == key) return int(i);
+    for (size_t i = 0; i < scene.cameras.size(); ++i)
+        if (lower(scene.cameras[i].name) == lower(key)) return int(i);
+    char* end = nullptr;
+    const long n = std::strtol(key.c_str(), &end, 10);
+    if (end && *end == '\0' && !key.empty() && n >= 0 && size_t(n) < scene.cameras.size()) return int(n);
+    return -1;
+}
+
 void initCamera(Camera& cam, const Scene& scene, RenderSettings& s) {
     const float r = std::max(scene.radius(), 1e-3f);
     // Fly speed: a brisk walk in real-world units (USD metersPerUnit), so a single room
@@ -207,11 +259,7 @@ void initCamera(Camera& cam, const Scene& scene, RenderSettings& s) {
                 s.moveSpeed != walk ? " - adjusted to the scene size" : "");
     s.livePosEpsilon = r * 1e-5f;
     if (scene.camera.valid) {
-        cam.position  = scene.camera.position;
-        cam.lookAlong(scene.camera.forward);
-        cam.vfovDeg   = scene.camera.vfovDeg;
-        cam.nearPlane = std::max(scene.camera.nearPlane, r * 1e-5f);
-        cam.farPlane  = std::max(scene.camera.farPlane, r * 4.0f);
+        applyUsdCamera(cam, scene.camera, scene);
     } else {
         const glm::vec3 c = scene.center();
         cam.position  = c + glm::vec3(0.0f, r * 0.25f, r * 1.4f);
@@ -275,8 +323,7 @@ int main(int argc, char** argv) {
         {
             UsdLoadOptions lo;
             lo.envOverride = cli.envPath;
-            lo.glassByName = !cli.noGlassByName;
-            lo.glassMode   = cli.glassMode;
+            lo.transmissionMode = cli.transmissionMode;
             lo.textureBudgetMB = size_t(cli.textureBudgetMB);
             lo.maxTextureSize  = cli.maxTextureSize;
             std::string err;
@@ -303,12 +350,46 @@ int main(int argc, char** argv) {
         if (cli.bounces > 0) settings.maxBounces = std::clamp(cli.bounces, 1, 32);
         if (cli.exposure < 1e8f) settings.exposureEV = cli.exposure;
         settings.envRotationDeg = cli.envRotation;
+        if (cli.noDenoise) settings.denoiserEnabled = settings.showDenoised = false;
+        if (cli.toneMapper >= 0) settings.toneMapper = ToneMapper(cli.toneMapper);
 
         optix.updateLighting(scene, settings);
         raster.updateLighting(scene, settings);
 
         Camera camera;
         initCamera(camera, scene, settings);
+        // USD cameras: the default is the stage's first camera.  A camera's ev_exposure
+        // (exporter user property) sets the exposure unless --exposure was given.
+        int usdCamera = scene.cameras.empty() ? -1 : 0;
+        if (!cli.usdCamera.empty()) {
+            usdCamera = findUsdCamera(scene, cli.usdCamera);
+            if (usdCamera < 0) {
+                std::fprintf(stderr, "No USD camera '%s'. Cameras in the stage:\n", cli.usdCamera.c_str());
+                for (size_t i = 0; i < scene.cameras.size(); ++i)
+                    std::fprintf(stderr, "  %2zu  %s\n", i, scene.cameras[i].name.c_str());
+                return 1;
+            }
+        }
+        auto selectUsdCamera = [&](int index, bool takeExposure) {
+            const SceneCamera& sc = scene.cameras[size_t(index)];
+            applyUsdCamera(camera, sc, scene);
+            if (takeExposure && std::isfinite(sc.exposureEV)) settings.exposureEV = sc.exposureEV;
+            std::printf("Camera: %s", sc.name.c_str());
+            if (std::isfinite(sc.exposureEV)) std::printf("  (ev_exposure %+.2f EV%s)", sc.exposureEV, takeExposure ? "" : ", overridden by --exposure");
+            std::printf("\n");
+        };
+        // (--camera without --usd-camera is a free pose: keep the default exposure.)
+        if (usdCamera >= 0 && !(cli.hasCamera && cli.usdCamera.empty())) selectUsdCamera(usdCamera, cli.exposure >= 1e8f);
+        std::vector<std::string> usdCameraNames;
+        for (const SceneCamera& sc : scene.cameras) usdCameraNames.push_back(sc.name);
+        if (cli.hasCamera) {
+            // Same up-axis conversion as the loader: Z-up (x, y, z) -> Y-up (x, z, -y).
+            auto toWorld = [&](const float* v) {
+                return scene.convertedFromZUp ? glm::vec3(v[0], v[2], -v[1]) : glm::vec3(v[0], v[1], v[2]);
+            };
+            camera.position = toWorld(cli.camera);
+            camera.lookAlong(toWorld(cli.camera + 3) - camera.position);
+        }
 
         int fbW = 0, fbH = 0;
         SDL_GetWindowSizeInPixels(window, &fbW, &fbH);
@@ -635,6 +716,8 @@ int main(int argc, char** argv) {
                 st.emissiveTris  = scene.stats.emissiveTriangles;
                 st.rasterDrawCalls = raster.lastDrawCalls();
                 st.mouseCaptured = mouseCaptured;
+                st.cameraNames   = &usdCameraNames;
+                st.cameraIndex   = usdCamera;
 
                 const HudActions act = hud.draw(settings, st);
                 if (act.modeChanged) enterMode(act.newMode);
@@ -648,6 +731,12 @@ int main(int argc, char** argv) {
                     optix.denoise();
                     settings.showDenoised = true;
                     needPresent = true;
+                }
+                if (act.cameraSelected >= 0 && size_t(act.cameraSelected) < scene.cameras.size()) {
+                    usdCamera = act.cameraSelected;
+                    selectUsdCamera(usdCamera, true);
+                    needPresent = true;
+                    enterMode(mode);  // new view: restart accumulation
                 }
                 if (act.screenshot) screenshotRequested = true;
                 if (act.vsyncChanged) SDL_GL_SetSwapInterval(settings.vsync ? 1 : 0);

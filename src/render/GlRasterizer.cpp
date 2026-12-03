@@ -142,7 +142,7 @@ vec3 srgbOetf(vec3 x) {
 void main() {
     vec3 base = uBaseColor;
     float alpha = uOpacity;
-    if (uHasTex[0] != 0) { vec4 t = sampleSlot(0); base = t.rgb; if (uHasTex[5] == 0) alpha *= t.a; }
+    if (uHasTex[0] != 0) base = sampleSlot(0).rgb;
     if (uHasTex[5] != 0) alpha = pick(sampleSlot(5), uChannel[5]);
     if (uAlphaCutoff > 0.0 && alpha < uAlphaCutoff) discard;
     base = clamp(base, 0.0, 1.0);
@@ -217,7 +217,7 @@ void main() {
     vec3 uvh = vec3(vUV, 1.0);
     vec2 uv = vec2(dot(uUvRow0[i], uvh), dot(uUvRow1[i], uvh));
     vec4 t = texture(tTex[i], vec2(uv.x, 1.0 - uv.y));
-    float a = uHasTex[5] != 0 ? pick(t, uChannel[5]) : (uHasTex[0] != 0 ? t.a * uOpacity : uOpacity);
+    float a = uHasTex[5] != 0 ? pick(t, uChannel[5]) : uOpacity;
     if (a < uAlphaCutoff) discard;
 }
 )GLSL";
@@ -414,7 +414,7 @@ bool GlRasterizer::initialize(const Scene& scene, size_t vramBytes, std::string&
         glVertexArrayAttribFormat(g.vao, 1, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float));
         glVertexArrayAttribFormat(g.vao, 2, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float));
         for (GLuint a = 0; a < 3; ++a) glVertexArrayAttribBinding(g.vao, a, 0);
-        for (const auto& sm : m.subMeshes) g.hasGlass |= scene.materials[sm.material].isGlass();
+        for (const auto& sm : m.subMeshes) g.hasGlass |= scene.materials[sm.material].isTransmissive();
     }
 
     createShadowMap(vramBytes > (size_t(12) << 30) ? 4096 : 2048);
@@ -497,7 +497,8 @@ void GlRasterizer::bindMaterial(const Scene& scene, const Material& m, GLuint p,
     glUniform1iv(u.channel, 6, ch);
     glUniform3fv(u.uvRow0, 6, row0);
     glUniform3fv(u.uvRow1, 6, row1);
-    glUniform1f(u.alphaCutoff, m.alphaCutout ? m.opacityThreshold : 0.0f);
+    // Stochastic alpha (path tracer) is shown as a 0.5 cut-out in the fast preview.
+    glUniform1f(u.alphaCutoff, m.alphaCutout ? m.opacityThreshold : (m.alphaStochastic ? 0.5f : 0.0f));
     glUniform1f(u.opacity, m.opacity);
     if (shadowPass) return;
     glUniform4fv(u.texScale, 6, scl);
@@ -506,7 +507,7 @@ void GlRasterizer::bindMaterial(const Scene& scene, const Material& m, GLuint p,
     glUniform3fv(u.emissive, 1, glm::value_ptr(m.emissive));
     glUniform1f(u.metallic, m.metallic);
     glUniform1f(u.roughness, m.roughness);
-    glUniform1f(u.transmission, m.isGlass() ? m.transmission : 0.0f);
+    glUniform1f(u.transmission, m.isTransmissive() ? m.transmission : 0.0f);
     (void)scene;
 }
 
@@ -546,8 +547,8 @@ void GlRasterizer::drawInstances(const Scene& scene, GLuint p, bool shadowPass, 
         glBindVertexArray(g.vao);
         for (const SubMesh& sm : m.subMeshes) {
             const Material& mat = scene.materials[sm.material];
-            if (shadowPass && mat.thinGlass) continue;  // windows let the sun in (solid glass casts a shadow, as in the path tracer)
-            if (!shadowPass && (mat.isGlass() != glassPass)) continue;
+            if (shadowPass && mat.thinTransmissive) continue;  // panes let the sun in (solid pieces cast a shadow, as in the path tracer)
+            if (!shadowPass && (mat.isTransmissive() != glassPass)) continue;
             bindMaterial(scene, mat, p, shadowPass);
             glDrawElements(GL_TRIANGLES, GLsizei(sm.indexCount), GL_UNSIGNED_INT,
                            reinterpret_cast<const void*>(uintptr_t(sm.firstIndex) * sizeof(uint32_t)));

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 
 namespace gpt {
@@ -178,6 +179,31 @@ void buildPreview(GpuImage& img, const T* src, int previewMax) {
 
 // Expand packed N-channel pixels (already in a 4-channel-stride buffer) so the
 // buffer holds the GPU layout.  For 3 channels: fill alpha. For grey colour: replicate.
+// Per-channel min / max / mean (normalised to 0..1) of the texels that go to the GPU.
+template <typename T>
+void computeChannelStats(GpuImage& img, const T* p) {
+    const int    nc = img.gpuChannels;
+    const size_t n  = size_t(img.width) * size_t(img.height);
+    const double scale = 1.0 / double(std::numeric_limits<T>::max());
+    for (int c = 0; c < nc; ++c) {
+        T lo = std::numeric_limits<T>::max(), hi = 0;
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const T v = p[i * nc + c];
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+            sum += v;
+        }
+        img.channelMin[c]  = float(lo * scale);
+        img.channelMax[c]  = float(hi * scale);
+        img.channelMean[c] = float(sum / double(std::max<size_t>(n, 1)) * scale);
+    }
+    for (int c = nc; c < 4; ++c) {  // channels the texture unit fills in: 0 for g/b, 1 for alpha
+        const float v = (c == 3) ? 1.0f : 0.0f;
+        img.channelMin[c] = img.channelMax[c] = img.channelMean[c] = v;
+    }
+}
+
 template <typename T>
 void finalizeChannels(T* buf, size_t pixelCount, int srcCh, int dstCh, T one) {
     if (dstCh == 4 && srcCh == 3) {
@@ -222,8 +248,18 @@ void previewSize(int width, int height, int previewMax, int& outWidth, int& outH
     outHeight = std::max(1, height / f);
 }
 
+// Material textures are read with straight (unassociated) alpha: UsdUVTexture returns the
+// file's channel values as stored, so an RGBA texture's colour must not be premultiplied
+// by its alpha.  (OpenImageIO associates alpha by default, which turned the tint of
+// constant-alpha glass textures - rgb 0.9, alpha 0.04 - almost black.)
+static std::unique_ptr<OIIO::ImageInput> openTexture(const std::string& path) {
+    OIIO::ImageSpec config;
+    config.attribute("oiio:UnassociatedAlpha", 1);
+    return OIIO::ImageInput::open(path, &config);
+}
+
 bool queryTextureInfo(const std::string& path, bool srgb, TextureInfo& info, std::string& err) {
-    auto in = OIIO::ImageInput::open(path);
+    auto in = openTexture(path);
     if (!in) {
         err = "OpenImageIO: cannot open '" + path + "': " + OIIO::geterror();
         return false;
@@ -239,7 +275,7 @@ bool queryTextureInfo(const std::string& path, bool srgb, TextureInfo& info, std
 
 std::unique_ptr<GpuImage> loadTextureImage(const std::string& path, bool srgb, int maxDimension, int previewMaxSize,
                                            PinnedStaging& staging, int& sourceChannels, std::string& err) {
-    auto in = OIIO::ImageInput::open(path);
+    auto in = openTexture(path);
     if (!in) {
         err = "OpenImageIO: cannot open '" + path + "': " + OIIO::geterror();
         return nullptr;
@@ -285,6 +321,7 @@ std::unique_ptr<GpuImage> loadTextureImage(const std::string& path, bool srgb, i
         img->width  = w;
         img->height = h;
         buildPreview<uint8_t>(*img, p, previewMaxSize);
+        computeChannelStats<uint8_t>(*img, p);
     } else {
         auto* p = static_cast<uint16_t*>(buf);
         finalizeChannels<uint16_t>(p, pixelCount, srcCh, dstCh, 65535);
@@ -293,6 +330,7 @@ std::unique_ptr<GpuImage> loadTextureImage(const std::string& path, bool srgb, i
         img->width  = w;
         img->height = h;
         buildPreview<uint16_t>(*img, p, previewMaxSize);
+        computeChannelStats<uint16_t>(*img, p);  // before the RGB linearisation below (alpha is unaffected)
         if (srgb) {
             // Hardware sRGB decode is 8-bit only: linearise 16-bit colour on the CPU.
             const auto& lut = srgb16ToLinear16Lut();

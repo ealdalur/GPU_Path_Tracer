@@ -16,11 +16,13 @@ enum RayType : uint32_t {
 };
 
 enum MaterialFlags : uint32_t {
-    MAT_THIN_GLASS   = 1u << 0,  // thin-walled dielectric (architectural glass)
-    MAT_ALPHA_CUTOUT = 1u << 1,  // opacity < opacityThreshold => hole
-    MAT_EMISSIVE     = 1u << 2,
-    MAT_NEEDS_ANYHIT = 1u << 3,  // cutout or transmissive => any-hit required
-    MAT_SOLID_GLASS  = 1u << 4,  // solid refracting dielectric (glass objects, wine glass stems, ...)
+    MAT_THIN_TRANSMISSION  = 1u << 0,  // thin-walled transmission (panes, curtains): through the sheet
+    MAT_ALPHA_CUTOUT       = 1u << 1,  // opacity < opacityThreshold => hole
+    MAT_EMISSIVE           = 1u << 2,
+    MAT_NEEDS_ANYHIT       = 1u << 3,  // alpha or thin transmission => any-hit required
+    MAT_SOLID_TRANSMISSION = 1u << 4,  // solid dielectric (glass objects): refracts in and out
+    MAT_ALPHA_STOCHASTIC   = 1u << 5,  // varying opacity, no threshold: pass straight through with prob. 1 - alpha
+    MAT_CLOSED_SHEET       = 1u << 6,  // thin + closed outward-wound piece: sheet evaluated on entry only
 };
 
 enum MeshFlags : uint32_t {

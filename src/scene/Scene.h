@@ -38,20 +38,30 @@ struct Material {
     float       opacityThreshold   = 0.0f;
     float       clearcoat          = 0.0f;
     float       clearcoatRoughness = 0.01f;
-    bool        thinGlass          = false;  // thin-walled (windows, panels): straight-through transmission
-    bool        solidGlass         = false;  // solid refracting dielectric (glass objects)
-    bool        solidGlassCandidate = false; // glass by name: thin or solid decided per mesh by shape
+    // Transmission (UsdPreviewSurface: constant opacity < 1 => transmission = 1 - opacity,
+    // shaped by ior and roughness).  Thin or solid is decided per connected piece of
+    // geometry: open or flat pieces are thin, closed pieces with volume are solid.
     float       transmission       = 0.0f;
-    bool        alphaCutout        = false;
+    bool        thinTransmissive   = false;  // thin-walled (panes, curtains): light passes through the sheet
+    bool        solidTransmissive  = false;  // solid dielectric (glass objects): refracts in and out
+    bool        transmissiveCandidate = false; // has transmission; thin/solid still to be decided per piece
+    // Thin piece that is a closed, consistently outward-wound surface (a pane modelled as a
+    // box): the sheet is evaluated once, on the entry (front-facing) hit; the exit hit is a
+    // no-op, so the tint and reflection are not applied twice.
+    bool        closedSheet        = false;
+    // Alpha (opacity texture with varying alpha):
+    bool        alphaCutout        = false;  // opacityThreshold > 0: hard cut-out at the threshold
+    bool        alphaStochastic    = false;  // no threshold: rays pass straight through with probability 1 - alpha
 
     TextureSlot baseColorTex, emissiveTex, metallicTex, roughnessTex, opacityTex, normalTex, clearcoatTex;
 
     bool isEmissive() const {
         return emissiveTex.valid() || emissive.x > 0.0f || emissive.y > 0.0f || emissive.z > 0.0f;
     }
-    bool isGlass() const { return thinGlass || solidGlass; }
-    // Solid glass is opaque to shadow rays (light through it arrives via refraction paths).
-    bool needsAnyHit() const { return alphaCutout || thinGlass; }
+    bool isTransmissive() const { return thinTransmissive || solidTransmissive; }
+    bool usesAlpha() const { return alphaCutout || alphaStochastic; }
+    // Thin transmission needs any-hit for shadow-ray transmittance; solid is opaque to shadow rays.
+    bool needsAnyHit() const { return usesAlpha() || thinTransmissive; }
 };
 
 struct SubMesh {
@@ -104,6 +114,12 @@ public:
     std::vector<uint8_t> preview;  // RGBA8, same encoding as the source (sRGB for colour)
     int                  previewWidth  = 0;
     int                  previewHeight = 0;
+
+    // Per-channel statistics of the GPU texels (0..1, before any sRGB decode), used to
+    // tell e.g. a constant-alpha glass texture from a varying-alpha cut-out mask.
+    float channelMin[4]  = {0, 0, 0, 0};
+    float channelMax[4]  = {1, 1, 1, 1};
+    float channelMean[4] = {0, 0, 0, 0};
 };
 
 struct EnvironmentLight {
@@ -150,6 +166,8 @@ struct DistantLight {
 
 struct SceneCamera {
     bool      valid = false;
+    std::string name;               // prim name (the parent Xform's name for Blender exports)
+    float     exposureEV = NAN;     // userProperties:ev_exposure if authored, else NaN
     glm::vec3 position{0.0f};
     glm::vec3 forward{0.0f, 0.0f, -1.0f};
     float     vfovDeg   = 50.0f;
@@ -166,8 +184,12 @@ struct SceneStats {
     size_t previewBytes       = 0;   // GL navigation previews (approx., incl. mips)
     int    textureCap         = 0;   // max path-tracer texture size chosen by the VRAM budget (0 = full)
     size_t texturesDownsized  = 0;   // how many textures were reduced to textureCap
-    size_t thinGlassPieces    = 0;   // connected pieces of glass-named geometry rendered thin (sheets)
-    size_t solidGlassPieces   = 0;   // ... rendered as solid, refracting glass
+    size_t thinTransmissivePieces  = 0;  // connected pieces with transmission rendered thin (open or flat)
+    size_t solidTransmissivePieces = 0;  // ... rendered solid (closed, with volume)
+    size_t closedSheetPieces       = 0;  // thin pieces that are closed panes (evaluated once per crossing)
+    size_t flippedPieces           = 0;  // closed transmissive pieces whose winding was inside-out (fixed)
+    size_t stochasticAlphaMaterials = 0; // varying-alpha materials without a threshold
+    size_t cutoutAlphaMaterials     = 0; // varying-alpha materials with opacityThreshold > 0
     int    previewCap         = 1024;
     size_t meshPrimsInUsd     = 0;
     double loadSeconds        = 0.0;
@@ -181,7 +203,8 @@ struct Scene {
     std::vector<std::unique_ptr<GpuImage>> images;
     EnvironmentLight                       env;
     std::vector<DistantLight>              distantLights;
-    SceneCamera                            camera;
+    SceneCamera                            camera;   // the default camera (first in the stage)
+    std::vector<SceneCamera>               cameras;  // all USD cameras, stage order
     glm::vec3                              bmin{0.0f}, bmax{0.0f};
     double                                 metersPerUnit   = 1.0;
     bool                                   convertedFromZUp = false;

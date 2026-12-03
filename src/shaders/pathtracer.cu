@@ -136,8 +136,8 @@ GPT_INLINE ShadingMaterial evalMaterial(const GpuMaterial& gm, float2 uv) {
     m.clearcoat = saturate(evalScalar(gm.clearcoatTex, gm.clearcoat, uv));
     m.ccAlpha   = fmaxf(gm.clearcoatRoughness * gm.clearcoatRoughness, kMinAlpha);
     m.opacity   = evalOpacity(gm, uv);
-    m.transmission = (gm.flags & (MAT_THIN_GLASS | MAT_SOLID_GLASS)) ? saturate(gm.transmission) : 0.0f;
-    m.solidGlass   = (gm.flags & MAT_SOLID_GLASS) != 0;
+    m.transmission = (gm.flags & (MAT_THIN_TRANSMISSION | MAT_SOLID_TRANSMISSION)) ? saturate(gm.transmission) : 0.0f;
+    m.solid        = (gm.flags & MAT_SOLID_TRANSMISSION) != 0;
     m.eta          = m.ior;  // set per hit (entering / leaving) by the integrator
     m.emission  = evalEmission(gm, uv);
     return m;
@@ -157,17 +157,23 @@ GPT_INLINE float3 applyNormalMap(const GpuMaterial& gm, const SurfaceHit& h, flo
     return isFinite3(n) ? n : Ns;
 }
 
-// Alpha-cutout test shared by both any-hit programs.  Returns true if the hit is a hole.
-GPT_INLINE bool isCutoutHole(const GpuMaterial& gm, const GpuMesh& mesh, uint3 tri) {
-    if (!(gm.flags & MAT_ALPHA_CUTOUT)) return false;
+// Opacity (UsdPreviewSurface presence) at the current any-hit intersection.
+GPT_INLINE float anyHitAlpha(const GpuMaterial& gm, const GpuMesh& mesh, uint3 tri) {
     const float2 b  = optixGetTriangleBarycentrics();
     const float2 uv = triangleUv(mesh, tri, b.x, b.y);
-    float alpha = evalOpacity(gm, uv);
-    if (gm.opacityTex.tex < 0 && gm.baseColorTex.tex >= 0 && gm.baseColorTex.channel < 0) {
-        // Opacity carried in the base-colour alpha channel.
-        alpha *= sampleTexRef(gm.baseColorTex, uv).w;
-    }
-    return alpha < gm.opacityThreshold;
+    return saturate(evalOpacity(gm, uv));
+}
+
+// Uniform [0,1) number for stochastic alpha, decorrelated per ray and primitive (any-hit
+// programs have no RNG state; ray origins / directions differ per sample).
+GPT_INLINE float anyHitRandom() {
+    const float3 o = optixGetWorldRayOrigin();
+    const float3 d = optixGetWorldRayDirection();
+    uint32_t h = hashU32(__float_as_uint(o.x) ^ hashU32(__float_as_uint(o.y) + 0x9E3779B9u));
+    h = hashU32(h ^ __float_as_uint(o.z) ^ hashU32(__float_as_uint(d.x)));
+    h = hashU32(h ^ __float_as_uint(d.y) ^ hashU32(__float_as_uint(d.z) + optixGetPrimitiveIndex()));
+    h = hashU32(h ^ optixGetInstanceIndex());
+    return float(h >> 8) * (1.0f / 16777216.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -339,12 +345,14 @@ GPT_INLINE RadianceHit traceRadiance(float3 o, float3 d) {
     return h;
 }
 
-// Returns the transmittance towards the light (0 if blocked).
-GPT_INLINE float3 traceShadow(float3 o, float3 d, float tmax) {
+// Returns the transmittance towards the light (0 if blocked).  viaScatteringSheet is set
+// when the ray went straight through a frosted sheet (see shadowPassesSheet()).
+GPT_INLINE float3 traceShadow(float3 o, float3 d, float tmax, bool& viaScatteringSheet) {
     uint32_t p0 = __float_as_uint(1.0f), p1 = __float_as_uint(1.0f), p2 = __float_as_uint(1.0f), p3 = 0u, p4 = 0u;
     optixTrace(params.tlas, o, d, 0.0f, tmax, 0.0f, OptixVisibilityMask(255),
                OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, RAY_TYPE_SHADOW,
                RAY_TYPE_COUNT, RAY_TYPE_SHADOW, p0, p1, p2, p3, p4);
+    viaScatteringSheet = p4 != 0u;
     if (p3 == 0u) return f3(0.0f);
     return make_float3(__uint_as_float(p0), __uint_as_float(p1), __uint_as_float(p2));
 }
@@ -361,6 +369,8 @@ GPT_INLINE void addContribution(float3& L, float3 c, bool indirect) {
 // ---------------------------------------------------------------------------
 //  The path integrator
 // ---------------------------------------------------------------------------
+// Metals smoother than this GGX alpha (roughness 0.1) count as mirrors for the denoiser guides.
+constexpr float kGuideMirrorAlpha = 0.01f;
 struct PathResult {
     float3   radiance;
     float3   albedo;
@@ -382,6 +392,15 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
     int    scatters  = 0;           // non-delta scattering events (counted against maxBounces)
     int    glassEvents = 0;         // delta glass reflections / refractions / pass-throughs
     bool   guideDone = false;
+    float3 guideTint = f3(1.0f);    // colour of the mirrors / clear glass the guides looked through
+    // Frosted sheets pass shadow rays for wide receiver lobes (see kShadowSheetAlpha).  On
+    // the current path segment:
+    //  * sheetsCovered: the segment was sampled from a wide lobe of a vertex whose NEE already
+    //    went through any frosted sheet on it, so such a sheet skips its own far-side NEE;
+    //  * lightsCovered: the segment scattered through such a sheet, so a light it hits was
+    //    already counted by that NEE and is skipped.
+    bool   sheetsCovered = false;
+    bool   lightsCovered = false;
     // Glass interactions get their own budget: a wine glass alone needs 6-8 interfaces.
     constexpr int kMaxGlassEvents = 24;
     const int maxIterations = params.maxBounces + kMaxGlassEvents + 2;
@@ -391,12 +410,12 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
         ++res.rays;
 
         if (!rh.hit) {
-            if (params.env.enabled && (scatters > 0 || params.env.visibleToCamera)) {
+            if (params.env.enabled && !lightsCovered && (scatters > 0 || params.env.visibleToCamera)) {
                 const float3 Le = envRadiance(dir);
                 float w = 1.0f;
                 if (!prevDelta) w = powerHeuristic(prevPdf, envPdf(dir) * params.pSelectEnv);
                 addContribution(res.radiance, beta * Le * w, scatters >= 2);
-                if (!guideDone) res.albedo = fminf3(Le, 1.0f);
+                if (!guideDone) res.albedo = guideTint * fminf3(Le, 1.0f);
             }
             break;
         }
@@ -411,14 +430,22 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
         float3 Ns = sh.Ns;
         const bool frontFace = dot(Ng, wo) >= 0.0f;
         if (!frontFace) { Ng = -Ng; Ns = -Ns; }
+
+        // Closed thin pane (a box of glass): the whole sheet - reflection, tint,
+        // transmission - was evaluated on the entry face, so leaving it changes nothing.
+        if ((gm.flags & MAT_CLOSED_SHEET) && !frontFace) {
+            if (++glassEvents > kMaxGlassEvents) break;
+            origin = offsetRay(sh.P, -Ng);
+            continue;
+        }
         Ns = applyNormalMap(gm, sh, Ns);
         if (dot(Ns, wo) <= 1e-4f) Ns = Ng;
 
         ShadingMaterial m = evalMaterial(gm, sh.uv);
-        if (m.solidGlass) m.eta = frontFace ? m.ior : 1.0f / m.ior;
+        if (m.solid) m.eta = frontFace ? m.ior : 1.0f / m.ior;
 
         // Emission (with MIS against triangle-light NEE).
-        if (!isBlack(m.emission)) {
+        if (!isBlack(m.emission) && !lightsCovered) {
             float w = 1.0f;
             if (!prevDelta) {
                 const GpuInstance& inst = params.instances[rh.inst];
@@ -437,11 +464,20 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
             addContribution(res.radiance, beta * m.emission * w, scatters >= 2);
         }
 
-        // Denoiser guide layers: first non-glass surface.
-        if (!guideDone && m.transmission < 0.5f) {
-            res.albedo = m.baseColor;
-            res.normal = Ns;
-            guideDone  = true;
+        // Denoiser guide layers (albedo, normal) come from the first surface seen "as itself".
+        // Clear glass and mirror-like metals are looked through: the guides take the surface
+        // seen in / through them, tinted by their colour.  Otherwise a mirror would hand the
+        // denoiser a flat, uniform plane and it would smear everything reflected in it.
+        if (!guideDone) {
+            const bool clearGlass = m.transmission >= 0.5f && !roughTransmission(m);
+            const bool mirror     = m.metallic >= 0.5f && m.alpha < kGuideMirrorAlpha;
+            if (clearGlass || mirror) {
+                guideTint *= m.baseColor;
+            } else {
+                res.albedo = guideTint * m.baseColor;
+                res.normal = Ns;
+                guideDone  = true;
+            }
         }
 
         if (scatters >= params.maxBounces) break;
@@ -450,20 +486,32 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
         const float3 woL   = frame.toLocal(wo);
 
         // ---- Next-event estimation ---------------------------------------
+        // A frosted sheet whose far side an earlier NEE vertex already reached does not
+        // sample lights behind it (that light would be counted twice).
+        const bool skipBackNee = sheetsCovered && scatteringShadowSheet(m);
         if (hasContinuousLobes(m)) {
             LightSample ls;
             if (sampleLight(sh.P, rng, ls)) {
                 const float3 wiL = frame.toLocal(ls.wi);
-                if (wiL.z > 0.0f && dot(ls.wi, Ng) > 0.0f) {
-                    float bsdfPdf;
-                    const float3 f = evalBsdf(m, woL, wiL, bsdfPdf);
+                // Lights in front of the surface, or behind it for rough thin transmission
+                // (light scattering through a curtain / frosted pane).
+                const bool front = wiL.z > 0.0f && dot(ls.wi, Ng) > 0.0f;
+                const bool back  = wiL.z < 0.0f && dot(ls.wi, Ng) < 0.0f && transmitsThroughSheet(m) && !skipBackNee;
+                if (front || back) {
+                    float bsdfPdf, bsdfPdfWide;
+                    const float3 f = evalBsdf(m, woL, wiL, bsdfPdf, &bsdfPdfWide);
                     if (!isBlack(f)) {
                         const float tmax = ls.dist >= kInfinity ? kInfinity : ls.dist * (1.0f - 1e-3f);
-                        const float3 Tr = traceShadow(offsetRay(sh.P, Ng), ls.wi, tmax);
+                        bool viaSheet = false;
+                        const float3 Tr = traceShadow(offsetRay(sh.P, front ? Ng : -Ng), ls.wi, tmax, viaSheet);
                         ++res.rays;
                         if (!isBlack(Tr)) {
-                            const float w = ls.noMis ? 1.0f : powerHeuristic(ls.pdf, bsdfPdf);
-                            addContribution(res.radiance, beta * f * Tr * ls.Li * (wiL.z * w / ls.pdf), scatters >= 1);
+                            // Through a frosted sheet only the wide lobes' share is taken here;
+                            // their BSDF-sampled counterpart is skipped (lightsCovered).
+                            const float w = viaSheet    ? (bsdfPdf > 0.0f ? bsdfPdfWide / bsdfPdf : 0.0f)
+                                            : ls.noMis ? 1.0f
+                                                       : powerHeuristic(ls.pdf, bsdfPdf);
+                            addContribution(res.radiance, beta * f * Tr * ls.Li * (fabsf(wiL.z) * w / ls.pdf), scatters >= 1);
                         }
                     }
                 }
@@ -476,31 +524,62 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
         if (!sampleBsdf(m, woL, uLobe, rng.next2D(), bs)) break;
         const float3 wiW = normalize(frame.toWorld(bs.wi));
 
-        if (bs.isDelta && ++glassEvents > kMaxGlassEvents) break;
+        // Delta and refraction events use the separate glass budget, not maxBounces.
+        if ((bs.isDelta || bs.refracted) && ++glassEvents > kMaxGlassEvents) break;
 
         if (bs.passThrough) {
-            // Null-scattering through thin glass: keep direction + MIS state so that
+            // Null-scattering through a smooth thin sheet: keep direction + MIS state so that
             // sunlight reaching the interior through windows is not double counted.
             beta *= bs.weight;
             origin = offsetRay(sh.P, -Ng);
+            // Null event: coverage of the segment carries on unchanged.
         } else if (bs.refracted) {
-            // Solid glass: continue on the other side of the interface.
+            // Solid transmission (smooth or rough): continue on the other side.  Lights
+            // seen through refraction are never sampled by NEE, so no MIS weight applies.
             if (dot(wiW, Ng) >= 0.0f) break;  // shading-normal inconsistency guard
             beta *= bs.weight;
             origin    = offsetRay(sh.P, -Ng);
             dir       = wiW;
+            sheetsCovered = lightsCovered = false;
             prevDelta = true;
             prevPdf   = 0.0f;
             prevPos   = sh.P;
+        } else if (bs.transmitted) {
+            // Rough thin transmission: a real (non-delta) scattering event on the far side.
+            if (dot(wiW, Ng) >= 0.0f) break;
+            beta *= bs.weight;
+            origin    = offsetRay(sh.P, -Ng);
+            dir       = wiW;
+            // If this sheet skipped its far-side NEE, the lights behind it (and behind further
+            // frosted sheets) belong to the earlier NEE; otherwise this vertex starts afresh.
+            if (skipBackNee) {
+                lightsCovered = true;
+                sheetsCovered = true;
+            } else {
+                lightsCovered = false;
+                sheetsCovered = bs.wide;
+            }
+            prevDelta = false;
+            prevPdf   = bs.pdf;
+            prevPos   = sh.P;
+            ++scatters;
+            if (scatters >= 3) {
+                const float q = fminf(maxComp(beta), 0.95f);
+                if (rng.next1D() >= q) break;
+                beta = beta / q;
+            }
         } else {
             if (dot(wiW, Ng) <= 0.0f) break;  // shading-normal light leak guard
             beta *= bs.weight;
             origin    = offsetRay(sh.P, Ng);
             dir       = wiW;
+            // A wide-lobe bounce did NEE through frosted sheets; glossy and delta ones did not.
+            sheetsCovered = !bs.isDelta && bs.wide;
+            lightsCovered = false;
             prevDelta = bs.isDelta;
             prevPdf   = bs.pdf;
             prevPos   = sh.P;
-            if (!bs.isDelta) ++scatters;  // glass mirror reflections use the glass budget
+            if (!bs.isDelta) ++scatters;  // mirror reflections off glass use the glass budget
 
             // Russian roulette after a few real bounces.
             if (scatters >= 3) {
@@ -575,7 +654,28 @@ extern "C" __global__ void __anyhit__radiance() {
     const GpuMesh&     mesh = params.meshes[inst.mesh];
     const uint32_t     prim = optixGetPrimitiveIndex();
     const GpuMaterial& gm   = params.materials[mesh.triMaterial[prim]];
-    if (isCutoutHole(gm, mesh, mesh.indices[prim])) optixIgnoreIntersection();
+    if (gm.flags & MAT_ALPHA_CUTOUT) {
+        if (anyHitAlpha(gm, mesh, mesh.indices[prim]) < gm.opacityThreshold) optixIgnoreIntersection();
+    } else if (gm.flags & MAT_ALPHA_STOCHASTIC) {
+        // Presence: the ray continues straight through with probability 1 - alpha.
+        if (anyHitRandom() >= anyHitAlpha(gm, mesh, mesh.indices[prim])) optixIgnoreIntersection();
+    }
+}
+
+// Multiplies the shadow-ray transmittance carried in payload 0..2 by T; terminates the
+// ray as blocked once (almost) nothing gets through.
+GPT_INLINE void attenuateShadow(float3 T) {
+    const float3 att = make_float3(__uint_as_float(optixGetPayload_0()) * T.x,
+                                   __uint_as_float(optixGetPayload_1()) * T.y,
+                                   __uint_as_float(optixGetPayload_2()) * T.z);
+    if (maxComp(att) < 1e-4f) {
+        optixTerminateRay();  // effectively opaque
+        return;
+    }
+    optixSetPayload_0(__float_as_uint(att.x));
+    optixSetPayload_1(__float_as_uint(att.y));
+    optixSetPayload_2(__float_as_uint(att.z));
+    optixIgnoreIntersection();
 }
 
 extern "C" __global__ void __anyhit__shadow() {
@@ -585,29 +685,38 @@ extern "C" __global__ void __anyhit__shadow() {
     const uint3        tri  = mesh.indices[prim];
     const GpuMaterial& gm   = params.materials[mesh.triMaterial[prim]];
 
-    if (isCutoutHole(gm, mesh, tri)) {
-        optixIgnoreIntersection();
-        return;
+    if (gm.flags & MAT_ALPHA_CUTOUT) {
+        if (anyHitAlpha(gm, mesh, tri) < gm.opacityThreshold) {
+            optixIgnoreIntersection();
+            return;
+        }
+    } else if (gm.flags & MAT_ALPHA_STOCHASTIC) {
+        // Expected visibility of stochastic alpha: noise-free leaf / card shadows.
+        const float a = anyHitAlpha(gm, mesh, tri);
+        if (a < 1.0f) {
+            attenuateShadow(f3(1.0f - a));
+            return;
+        }
     }
-    if (gm.flags & MAT_THIN_GLASS) {
+    if (gm.flags & MAT_THIN_TRANSMISSION) {
+        const float3 p0 = mesh.positions[tri.x], p1 = mesh.positions[tri.y], p2 = mesh.positions[tri.z];
+        const float3 Ng  = normalize(xformVector(inst.normalToWorld, cross(p1 - p0, p2 - p0)));
+        const float3 dir = optixGetWorldRayDirection();
+        // Closed pane: attenuated once, on the entry face; the exit face is a no-op.
+        if ((gm.flags & MAT_CLOSED_SHEET) && dot(Ng, dir) > 0.0f) {
+            optixIgnoreIntersection();
+            return;
+        }
         const float2 b  = optixGetTriangleBarycentrics();
         const float2 uv = triangleUv(mesh, tri, b.x, b.y);
         const ShadingMaterial m = evalMaterial(gm, uv);
-        const float3 p0 = mesh.positions[tri.x], p1 = mesh.positions[tri.y], p2 = mesh.positions[tri.z];
-        const float3 Ng = normalize(xformVector(inst.normalToWorld, cross(p1 - p0, p2 - p0)));
-        const float3 T  = thinGlassTransmittance(m, dot(Ng, optixGetWorldRayDirection()));
-        const float3 att = make_float3(__uint_as_float(optixGetPayload_0()) * T.x,
-                                       __uint_as_float(optixGetPayload_1()) * T.y,
-                                       __uint_as_float(optixGetPayload_2()) * T.z);
-        if (maxComp(att) < 1e-4f) {
-            optixTerminateRay();  // effectively opaque
+        // Clear and frosted sheets pass shadow rays straight through.  Diffusing sheets
+        // (curtains) block them - their light reaches the far side through the BSDF.
+        if (shadowPassesSheet(m)) {
+            if (roughTransmission(m)) optixSetPayload_4(1u);
+            attenuateShadow(thinTransmittance(m, dot(Ng, dir)));
             return;
         }
-        optixSetPayload_0(__float_as_uint(att.x));
-        optixSetPayload_1(__float_as_uint(att.y));
-        optixSetPayload_2(__float_as_uint(att.z));
-        optixIgnoreIntersection();
-        return;
     }
     optixTerminateRay();  // opaque blocker
 }

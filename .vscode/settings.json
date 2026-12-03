@@ -11,5 +11,7 @@
   "files.associations": {
     "*.cu": "cuda-cpp",
     "*.h": "cpp"
-  }
+  },
+  "python-envs.terminal.autoActivationType": "off",
+  "python.terminal.activateEnvironment": false
 }

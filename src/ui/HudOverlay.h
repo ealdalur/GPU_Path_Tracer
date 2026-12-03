@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace gpt {
 
@@ -35,6 +36,8 @@ struct HudStats {
     int         rasterDrawCalls = 0;
     bool        mouseCaptured   = false;
     std::string scenePath;
+    const std::vector<std::string>* cameraNames = nullptr;  // USD cameras
+    int         cameraIndex     = -1;                     // last selected USD camera
 };
 
 struct HudActions {
@@ -45,6 +48,7 @@ struct HudActions {
     bool       lightingChanged = false;  // env rotation / intensity
     bool       screenshot      = false;
     bool       vsyncChanged    = false;
+    int        cameraSelected  = -1;     // USD camera picked in the HUD
 };
 
 class HudOverlay {

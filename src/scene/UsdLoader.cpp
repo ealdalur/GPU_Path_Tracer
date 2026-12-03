@@ -54,35 +54,6 @@ std::string toUtf8(const fs::path& p) {
     return std::string(s.begin(), s.end());
 }
 
-std::string toLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    return s;
-}
-
-// Split a name into lower-case words at non-alphanumerics, camelCase and letter/digit
-// boundaries: "Neighbor_WinGlass" -> {neighbor, win, glass}; "WineGlass" -> {wine, glass}.
-std::vector<std::string> nameWords(const std::string& name) {
-    std::vector<std::string> words;
-    std::string cur;
-    auto flush = [&] {
-        if (!cur.empty()) words.push_back(toLower(cur));
-        cur.clear();
-    };
-    for (size_t i = 0; i < name.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(name[i]);
-        if (!std::isalnum(c)) { flush(); continue; }
-        if (!cur.empty()) {
-            const unsigned char p = static_cast<unsigned char>(cur.back());
-            const bool camel   = std::islower(p) && std::isupper(c);
-            const bool digitIn = std::isdigit(p) != std::isdigit(c);
-            if (camel || digitIn) flush();
-        }
-        cur.push_back(char(c));
-    }
-    flush();
-    return words;
-}
-
 // Thickness of a set of points relative to its size: sqrt(smallest / largest eigenvalue
 // of their covariance) (rotation invariant).  A flat sheet of thickness t and width w
 // gives ~t/w; a sphere gives 1.
@@ -115,8 +86,9 @@ float thicknessRatio(const std::vector<glm::vec3>& points) {
     return float(std::sqrt(std::max(eMin, 0.0) / eMax));
 }
 
-// Glass pieces thinner than this (relative to their width) are treated as glass sheets.
-constexpr float kFlatGlassRatio = 0.04f;
+// Closed transmissive pieces thinner than this (relative to their width) are treated as
+// sheets (panes, shelves, slabs) rather than solid objects.
+constexpr float kFlatRatio = 0.04f;
 
 // Re-order a mesh's triangles so each material is one contiguous range, and rebuild
 // the sub-mesh list (needed after per-triangle material changes).
@@ -457,13 +429,15 @@ struct PointInstancerInfo {
 };
 
 struct CameraInfo {
-    bool      found = false;
+    std::string name;
+    float     exposureEV = NAN;  // userProperties:ev_exposure (camera prim or its parent Xform)
     glm::mat4 world{1.0f};
     float     focalLength = 50.0f, verticalAperture = 15.2908f, znear = 0.1f, zfar = 10000.0f;
 };
 
 struct StageInfo {
-    CameraInfo                        camera;
+    std::vector<CameraInfo>           cameras;   // stage order
+    std::unordered_map<std::string, float> exposureByPath;  // Xform prims with userProperties:ev_exposure
     std::unordered_map<std::string, glm::mat4> worldByPath;
     DomeInfo                          dome;
     std::vector<DistantLight>         distant;   // in stage space (before up-axis conversion)
@@ -477,6 +451,16 @@ bool getRawProp(const PropMap& props, const char* name, T& out) {
     if (it == props.end() || !it->second.is_attribute()) return false;
     const tu::Attribute& a = it->second.get_attribute();
     return a.template get_value<T>(&out);  // default (non time-sampled) value
+}
+
+// Per-camera exposure written by the exporter as a custom attribute (Blender user property).
+template <typename PropMap>
+bool userExposure(const PropMap& props, float& ev) {
+    double d = 0.0;
+    float  f = 0.0f;
+    if (getRawProp(props, "userProperties:ev_exposure", d)) { ev = float(d); return true; }
+    if (getRawProp(props, "userProperties:ev_exposure", f)) { ev = f; return true; }
+    return false;
 }
 
 template <typename AttrT, typename T>
@@ -522,19 +506,25 @@ void walkXformNodes(const ty::XformNode& xn, StageInfo& info) {
                 }
             }
         } else if (const auto* gc = xn.prim->as<tu::GeomCamera>()) {
-            if (!info.camera.found) {
-                CameraInfo& c = info.camera;
-                c.found = true;
-                c.world = world;
-                getFallback(gc->focalLength, c.focalLength);
-                getFallback(gc->verticalAperture, c.verticalAperture);
-                tu::value::float2 clip{};
-                clip[0] = c.znear;
-                clip[1] = c.zfar;
-                getFallback(gc->clippingRange, clip);
-                c.znear = clip[0];
-                c.zfar  = clip[1];
+            CameraInfo c;
+            c.name  = path.substr(path.find_last_of('/') + 1);
+            c.world = world;
+            getFallback(gc->focalLength, c.focalLength);
+            getFallback(gc->verticalAperture, c.verticalAperture);
+            tu::value::float2 clip{};
+            clip[0] = c.znear;
+            clip[1] = c.zfar;
+            getFallback(gc->clippingRange, clip);
+            c.znear = clip[0];
+            c.zfar  = clip[1];
+            if (!userExposure(gc->props, c.exposureEV)) {
+                auto it = info.exposureByPath.find(path.substr(0, path.find_last_of('/')));
+                if (it != info.exposureByPath.end()) c.exposureEV = it->second;
             }
+            info.cameras.push_back(std::move(c));
+        } else if (const auto* xf = xn.prim->as<tu::Xform>()) {
+            float ev = 0.0f;
+            if (userExposure(xf->props, ev)) info.exposureByPath[path] = ev;
         } else if (const auto* sl = xn.prim->as<tu::DistantLight>()) {
             DistantLight L;
             getFallback(sl->intensity, L.intensity);
@@ -773,43 +763,55 @@ public:
         if (m.baseColorTex.valid()) m.baseColor = glm::vec3(1.0f);  // texture overrides the fallback value
         if (m.emissiveTex.valid() && m.emissive == glm::vec3(0.0f)) m.emissive = glm::vec3(1.0f);
 
-        // Opacity / glass interpretation (UsdPreviewSurface has no transmission input and
-        // Blender does not export one):
-        //   threshold > 0 or opacity texture        -> alpha cut-out (leaves, fences, decals)
-        //   constant opacity < 1                    -> thin glass, transmission = 1 - opacity
-        //                                              (bulbs, water surfaces, plastic sheets)
-        //   name word window/win/windshield/...      -> thin glass (sunlight must pass windows)
-        //   name word glass/crystal                  -> glass whose kind is decided per mesh by
-        //                                              shape: flat sheets stay thin, objects with
-        //                                              volume become solid, refracting glass
-        if (m.opacityThreshold > 0.0f || m.opacityTex.valid()) {
-            m.alphaCutout = true;
-            if (m.opacityThreshold <= 0.0f) m.opacityThreshold = 0.5f;
-        } else if (m.opacity < 0.999f) {
-            m.thinGlass    = true;
-            m.transmission = std::clamp(1.0f - m.opacity, 0.0f, 1.0f);
-        }
-        if (opt_.glassByName && !m.alphaCutout) {
-            const std::vector<std::string> words = nameWords(m.name);
-            auto has = [&](std::initializer_list<const char*> keys) {
-                for (const auto& w : words)
-                    for (const char* k : keys)
-                        if (w == k) return true;
-                return false;
-            };
-            const bool windowLike = has({"window", "windows", "win", "windshield", "windscreen", "glazing"});
-            const bool glassLike  = has({"glass", "crystal"});
-            if (windowLike || glassLike) {
-                m.thinGlass    = true;
-                m.transmission = 1.0f;
-                m.metallic     = 0.0f;
-                m.solidGlassCandidate = glassLike && !windowLike;
-            }
-        }
+        classifyOpacity(m);
         return m;
     }
 
 private:
+    // UsdPreviewSurface opacity -> alpha cut-out / stochastic alpha / transmission.
+    // Purely data driven (no material names):
+    //   * An opacity texture whose (scaled) value is constant over the image - e.g. an
+    //     exporter's constant-alpha RGBA "glass" texture - is replaced by that constant.
+    //   * A varying opacity texture is alpha (presence): a hard cut-out at
+    //     opacityThreshold when that is > 0 (USD semantics), otherwise stochastic alpha.
+    //   * A constant opacity < 1 is transmission (= 1 - opacity), shaped by ior and
+    //     roughness.  Whether it is thin or solid is decided later per piece of geometry.
+    void classifyOpacity(Material& m) const {
+        float op = m.opacity;
+        bool  varying = false;
+        if (m.opacityTex.valid()) {
+            const GpuImage& img = *scene_.images[size_t(m.opacityTex.image)];
+            const int   c     = std::clamp(m.opacityTex.channel < 0 ? 0 : m.opacityTex.channel, 0, 3);
+            const float scale = m.opacityTex.scale[c], bias = m.opacityTex.bias[c];
+            const float lo = img.channelMin[c] * scale + bias, hi = img.channelMax[c] * scale + bias;
+            if (std::abs(hi - lo) <= kConstantAlphaRange) {
+                op           = std::clamp(img.channelMean[c] * scale + bias, 0.0f, 1.0f);
+                m.opacityTex = TextureSlot{};
+            } else {
+                varying = true;
+            }
+        }
+        m.opacity = op;
+        if (varying) {
+            if (m.opacityThreshold > 0.0f) {
+                m.alphaCutout = true;
+                ++scene_.stats.cutoutAlphaMaterials;
+            } else {
+                m.alphaStochastic = true;
+                ++scene_.stats.stochasticAlphaMaterials;
+            }
+        } else if (m.opacityThreshold > 0.0f && op < m.opacityThreshold) {
+            m.alphaCutout = true;  // constant opacity below the threshold: fully cut away
+        } else if (op < 0.999f) {
+            m.transmission          = std::clamp(1.0f - op, 0.0f, 1.0f);
+            m.thinTransmissive      = true;  // until the per-piece test decides
+            m.transmissiveCandidate = true;
+        }
+    }
+
+    // An opacity texture whose values span at most this range counts as constant.
+    static constexpr float kConstantAlphaRange = 1.0f / 64.0f;
+
     int loadImage(const std::string& file, bool srgb, int& srcCh) {
         const auto key = std::make_pair(file, srgb);
         if (planOnly_) {
@@ -1204,35 +1206,48 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
         tydraToMesh[i] = found;
     }
 
-    // ---- 5b. Glass: thin sheets vs. solid objects -------------------------------------
-    // Glass-named materials start out thin.  Each separate piece of glass in a mesh (a
-    // connected set of triangles, welded by position so UV/normal seams don't split it) is
-    // judged by its own shape: pieces with volume (wine glasses, bottles, spheres, lenses)
-    // get a solid-glass copy of the material; flat sheets (panes, shower panels, shelves)
-    // stay thin so light keeps passing through them.  Judging pieces rather than whole
-    // meshes keeps e.g. an L-shaped shower enclosure (two flat panels) thin.
+    // ---- 5b. Transmission: thin sheets vs. solid objects -------------------------------
+    // Transmissive materials start out thin.  Each connected piece of transmissive
+    // geometry (welded by position so UV/normal seams don't split it) is judged by its own
+    // geometry: an OPEN surface (curtain, single plane) or a closed but FLAT piece (pane,
+    // shelf, slab) stays thin; a CLOSED piece with volume (wine glass, bottle, sphere) gets
+    // a solid copy of the material, which refracts light in and out.
+    //
+    // Closed pieces must be wound consistently with outward normals: solid refraction
+    // tells entering from leaving by the facing, and a closed thin pane is evaluated only
+    // on its entry face.  A consistently wound piece with negative signed volume is
+    // inside-out and gets its winding flipped.  (Instance transforms need no care: the
+    // device transforms geometric normals with the inverse transpose, which keeps an
+    // outward normal outward even under a mirroring transform.)
     {
-        std::vector<int> solidVariant(scene.materials.size(), -1);
-        auto solidOf = [&](uint32_t mat) -> uint32_t {
-            int& v = solidVariant[mat];
+        // Material variants, created on demand: 0 = solid, 1 = closed thin pane.
+        std::vector<std::array<int, 2>> variant(scene.materials.size(), {-1, -1});
+        auto variantOf = [&](uint32_t mat, int kind) -> uint32_t {
+            int v = variant[mat][size_t(kind)];
             if (v < 0) {
-                Material solidMat            = scene.materials[mat];
-                solidMat.name               += " (solid)";
-                solidMat.thinGlass           = false;
-                solidMat.solidGlass          = true;
-                solidMat.solidGlassCandidate = false;
+                Material vm              = scene.materials[mat];
+                vm.transmissiveCandidate = false;
+                if (kind == 0) {
+                    vm.name             += " (solid)";
+                    vm.thinTransmissive  = false;
+                    vm.solidTransmissive = true;
+                } else {
+                    vm.name       += " (pane)";
+                    vm.closedSheet = true;
+                }
                 v = int(scene.materials.size());
-                scene.materials.push_back(solidMat);
-                solidVariant.push_back(-1);
+                scene.materials.push_back(vm);
+                variant.push_back({-1, -1});
+                variant[mat][size_t(kind)] = v;
             }
             return uint32_t(v);
         };
         static const bool debug = std::getenv("GPT_USD_DEBUG") != nullptr;
         for (Mesh& mesh : scene.meshes) {
             const uint32_t numTris = mesh.triangleCount();
-            auto isCandidate = [&](uint32_t t) { return scene.materials[mesh.triMaterial[t]].solidGlassCandidate; };
+            auto isCandidate = [&](uint32_t t) { return scene.materials[mesh.triMaterial[t]].transmissiveCandidate; };
             bool hasCandidate = false;
-            for (const SubMesh& sm : mesh.subMeshes) hasCandidate |= scene.materials[sm.material].solidGlassCandidate;
+            for (const SubMesh& sm : mesh.subMeshes) hasCandidate |= scene.materials[sm.material].transmissiveCandidate;
             if (!hasCandidate) continue;
 
             // Weld vertices by exact position, then union-find over candidate triangles.
@@ -1254,40 +1269,80 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
                 return a;
             };
             auto unite = [&](uint32_t a, uint32_t b) { parent[find(a)] = find(b); };
+            auto corner = [&](uint32_t t, int k) { return weld[mesh.indices[t * 3 + k]]; };
             for (uint32_t t = 0; t < numTris; ++t) {
                 if (!isCandidate(t)) continue;
-                const uint32_t a = weld[mesh.indices[t * 3]], b = weld[mesh.indices[t * 3 + 1]], c = weld[mesh.indices[t * 3 + 2]];
-                unite(a, b);
-                unite(a, c);
+                unite(corner(t, 0), corner(t, 1));
+                unite(corner(t, 0), corner(t, 2));
             }
             std::map<uint32_t, std::vector<uint32_t>> pieces;  // root -> triangles
             for (uint32_t t = 0; t < numTris; ++t)
-                if (isCandidate(t)) pieces[find(weld[mesh.indices[t * 3]])].push_back(t);
+                if (isCandidate(t)) pieces[find(corner(t, 0))].push_back(t);
 
             bool changed = false;
             for (const auto& [root, tris] : pieces) {
+                // Closed   = every (welded) edge is shared by an even number of triangles.
+                // Oriented = closed, and every edge is traversed equally often in both directions.
+                std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, int>> edgeUse;  // uses, net direction
                 std::vector<glm::vec3> pts;
                 std::vector<char> seen(welded.size(), 0);
-                for (uint32_t t : tris)
+                for (uint32_t t : tris) {
                     for (int k = 0; k < 3; ++k) {
-                        const uint32_t w = weld[mesh.indices[t * 3 + k]];
-                        if (!seen[w]) { seen[w] = 1; pts.push_back(welded[w]); }
+                        const uint32_t a = corner(t, k), b = corner(t, (k + 1) % 3);
+                        if (a != b) {
+                            auto& e = edgeUse[{std::min(a, b), std::max(a, b)}];
+                            ++e.first;
+                            e.second += a < b ? 1 : -1;
+                        }
+                        if (!seen[a]) { seen[a] = 1; pts.push_back(welded[a]); }
                     }
+                }
+                bool closed = true, oriented = true;
+                for (const auto& [key, e] : edgeUse) {
+                    closed   = closed && (e.first % 2) == 0;
+                    oriented = oriented && e.second == 0;
+                }
+                oriented = oriented && closed;
                 const float ratio = thicknessRatio(pts);
                 bool solid = false;
-                if (opt.glassMode == GlassMode::Solid) solid = true;
-                else if (opt.glassMode == GlassMode::Auto) solid = ratio >= kFlatGlassRatio;
-                if (debug)
-                    std::printf("  [glass] %-40s thickness ratio %.3f -> %-5s (%zu tris, %s)\n",
-                                scene.materials[mesh.triMaterial[tris.front()]].name.c_str(), ratio,
-                                solid ? "solid" : "thin", tris.size(), mesh.name.c_str());
-                if (!solid) {
-                    ++scene.stats.thinGlassPieces;
-                    continue;
+                if (opt.transmissionMode == TransmissionMode::Solid) solid = true;
+                else if (opt.transmissionMode == TransmissionMode::Auto) solid = closed && ratio >= kFlatRatio;
+
+                // Signed volume (divergence theorem, relative to one vertex for precision).
+                bool flipped = false;
+                if (oriented) {
+                    double vol = 0.0;
+                    const glm::dvec3 o(pts.front());
+                    for (uint32_t t : tris) {
+                        const glm::dvec3 p0 = glm::dvec3(welded[corner(t, 0)]) - o;
+                        const glm::dvec3 p1 = glm::dvec3(welded[corner(t, 1)]) - o;
+                        const glm::dvec3 p2 = glm::dvec3(welded[corner(t, 2)]) - o;
+                        vol += glm::dot(p0, glm::cross(p1, p2)) / 6.0;
+                    }
+                    if (vol < 0.0) {  // inside-out: flip the winding of the whole piece
+                        for (uint32_t t : tris) std::swap(mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2]);
+                        ++scene.stats.flippedPieces;
+                        flipped = true;
+                    }
                 }
-                ++scene.stats.solidGlassPieces;
-                for (uint32_t t : tris) mesh.triMaterial[t] = solidOf(mesh.triMaterial[t]);
-                changed = true;
+                const bool pane = !solid && oriented;
+                if (debug)
+                    std::printf("  [transmission] %-34s %-18s thickness %.3f -> %-5s%s (%zu tris, %s)\n",
+                                scene.materials[mesh.triMaterial[tris.front()]].name.c_str(),
+                                !closed ? "open" : (oriented ? "closed" : "closed, unoriented"), ratio,
+                                solid ? "solid" : (pane ? "pane" : "thin"), flipped ? " [winding flipped]" : "",
+                                tris.size(), mesh.name.c_str());
+                if (solid) {
+                    ++scene.stats.solidTransmissivePieces;
+                } else {
+                    ++scene.stats.thinTransmissivePieces;
+                    if (pane) ++scene.stats.closedSheetPieces;
+                }
+                if (solid || pane) {
+                    for (uint32_t t : tris) mesh.triMaterial[t] = variantOf(mesh.triMaterial[t], solid ? 0 : 1);
+                    changed = true;
+                }
+                changed = changed || flipped;
             }
             if (changed) sortTrianglesByMaterial(mesh);
         }
@@ -1344,16 +1399,22 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
 
     // ---- 6. Camera --------------------------------------------------------------------
     timer.next("camera");
-    if (info.camera.found) {
-        const CameraInfo& c = info.camera;
+    for (const CameraInfo& c : info.cameras) {
         const glm::mat4 w = C * c.world;
-        scene.camera.valid     = true;
-        scene.camera.position  = glm::vec3(w[3]);
-        scene.camera.forward   = glm::normalize(glm::mat3(w) * glm::vec3(0, 0, -1));
-        const float yfov       = 2.0f * std::atan(0.5f * c.verticalAperture / std::max(c.focalLength, 1e-3f));
-        scene.camera.vfovDeg   = (std::isfinite(yfov) && yfov > 0.01f && yfov < 3.0f) ? glm::degrees(yfov) : 50.0f;
-        scene.camera.nearPlane = std::max(c.znear, 1e-4f);
-        scene.camera.farPlane  = std::max(c.zfar, scene.camera.nearPlane * 10.0f);
+        SceneCamera sc;
+        sc.valid      = true;
+        sc.name       = c.name;
+        sc.exposureEV = c.exposureEV;
+        sc.position   = glm::vec3(w[3]);
+        sc.forward    = glm::normalize(glm::mat3(w) * glm::vec3(0, 0, -1));
+        const float yfov = 2.0f * std::atan(0.5f * c.verticalAperture / std::max(c.focalLength, 1e-3f));
+        sc.vfovDeg    = (std::isfinite(yfov) && yfov > 0.01f && yfov < 3.0f) ? glm::degrees(yfov) : 50.0f;
+        sc.nearPlane  = std::max(c.znear, 1e-4f);
+        sc.farPlane   = std::max(c.zfar, sc.nearPlane * 10.0f);
+        scene.cameras.push_back(sc);
+    }
+    if (!scene.cameras.empty()) {
+        scene.camera = scene.cameras.front();
     } else if (!cameras.empty()) {
         const auto& [camId, camWorld] = cameras.front();
         if (camId >= 0 && size_t(camId) < rs.cameras.size()) {
@@ -1432,13 +1493,24 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
                         scene.stats.texturesDownsized, scene.images.size(), scene.stats.textureCap);
         else
             std::printf("  all textures loaded at full resolution\n");
-        if (scene.stats.thinGlassPieces + scene.stats.solidGlassPieces > 0)
-            std::printf("  glass-named pieces: %zu solid (refracting), %zu thin (flat sheets)%s\n",
-                        scene.stats.solidGlassPieces, scene.stats.thinGlassPieces,
-                        opt.glassMode == GlassMode::Auto ? "" : (opt.glassMode == GlassMode::Solid ? " [--glass solid]" : " [--glass thin]"));
+        if (scene.stats.thinTransmissivePieces + scene.stats.solidTransmissivePieces > 0)
+            std::printf("  transmissive pieces: %zu solid (closed, refracting), %zu thin (open or flat; %zu of them "
+                        "closed panes)%s\n",
+                        scene.stats.solidTransmissivePieces, scene.stats.thinTransmissivePieces,
+                        scene.stats.closedSheetPieces,
+                        opt.transmissionMode == TransmissionMode::Auto
+                            ? ""
+                            : (opt.transmissionMode == TransmissionMode::Solid ? " [--transmission solid]" : " [--transmission thin]"));
+        if (scene.stats.flippedPieces > 0)
+            std::printf("  %zu closed transmissive pieces were wound inside-out; their winding was flipped\n",
+                        scene.stats.flippedPieces);
+        if (scene.stats.cutoutAlphaMaterials + scene.stats.stochasticAlphaMaterials > 0)
+            std::printf("  alpha materials: %zu stochastic (no threshold), %zu hard cut-out (opacityThreshold)\n",
+                        scene.stats.stochasticAlphaMaterials, scene.stats.cutoutAlphaMaterials);
         std::printf("  environment: %s (%dx%d)%s\n", scene.env.path.c_str(), scene.env.image ? scene.env.image->width : 0,
                     scene.env.image ? scene.env.image->height : 0, info.dome.found ? "" : "  [no UsdLuxDomeLight]");
-        std::printf("  distant lights: %zu, camera: %s\n", scene.distantLights.size(), scene.camera.valid ? "from USD" : "auto");
+        std::printf("  distant lights: %zu, cameras: %zu%s\n", scene.distantLights.size(), scene.cameras.size(),
+                    scene.camera.valid ? "" : " (camera placed automatically)");
         std::printf("  loaded in %.2f s\n", scene.stats.loadSeconds);
         timer.print();
     }

@@ -14,8 +14,16 @@ opening facing the back wall (away from the window):
   * Henrik Wann Jensen's photon-mapping box (mirror sphere + glass sphere)
 
 Exercises: UsdPreviewSurface (+UsdUVTexture / UsdPrimvarReader_float2), sRGB and
-raw textures, thin glass (window) and solid refracting glass (sphere), clearcoat,
-metal, emissive meshes, identical meshes (BLAS de-duplication) and a UsdGeomCamera.
+raw textures, transmission (thin window pane, rough sheer curtain, sunlit frosted glass
+screen, solid refracting sphere), clearcoat, metal, emissive meshes, identical meshes (BLAS de-duplication) and
+a UsdGeomCamera.
+
+Material conventions (same as the house exporter - nothing depends on prim names):
+  * transmission = 1 - opacity for a uniform (scalar) opacity < 1, with ior/roughness
+    setting the dielectric; the renderer decides thin vs solid from the mesh shape
+    (open or flat => thin sheet, closed with volume => solid refraction)
+  * a spatially varying opacity texture is alpha (cut-out if opacityThreshold > 0,
+    stochastic straight-through otherwise)
 
 Requirements:  pip install usd-core numpy
 Usage:         python tools/make_test_scene.py [output_dir]
@@ -290,7 +298,9 @@ def main():
     m_floor = material(stage, f"{M}/Floor", base_tex="./textures/floor_albedo.png", rough_tex="./textures/floor_roughness.png")
     m_wall = material(stage, f"{M}/WallPaint", base=(0.80, 0.78, 0.74), rough=0.85)
     m_ceiling = material(stage, f"{M}/Ceiling", base=(0.85, 0.85, 0.85), rough=0.9)
-    m_glass = material(stage, f"{M}/WindowGlass", base=(0.95, 0.98, 0.97), rough=0.0, ior=1.52)
+    m_glass = material(stage, f"{M}/WindowGlass", base=(0.95, 0.98, 0.97), rough=0.0, ior=1.52, opacity=0.04)
+    m_sheer = material(stage, f"{M}/SheerLinen", base=(0.93, 0.88, 0.78), rough=0.95, ior=1.5, opacity=0.45)
+    m_frosted = material(stage, f"{M}/FrostedScreen", base=(0.95, 0.97, 0.97), rough=0.35, ior=1.5, opacity=0.05)
     m_crate = material(stage, f"{M}/CrateWood", base=(0.45, 0.30, 0.16), rough=0.6)
     m_gold = material(stage, f"{M}/Gold", base=(1.0, 0.78, 0.34), metal=1.0, rough=0.22)
     m_lamp = material(stage, f"{M}/LampPanel", base=(1, 1, 1), emissive=(3.0, 2.7, 2.3))
@@ -301,7 +311,7 @@ def main():
     m_cb_green = material(stage, f"{M}/CornellGreen", base=(0.14, 0.45, 0.091), rough=1.0)
     m_cb_light = material(stage, f"{M}/CornellLight", base=(0.78, 0.78, 0.78), emissive=(17.0, 12.0, 4.0))
     m_mirror = material(stage, f"{M}/MirrorChrome", base=(0.95, 0.95, 0.95), metal=1.0, rough=0.0)
-    m_sphere_glass = material(stage, f"{M}/SphereGlass", base=(1.0, 1.0, 1.0), rough=0.0, ior=1.5)
+    m_sphere_glass = material(stage, f"{M}/SphereGlass", base=(1.0, 1.0, 1.0), rough=0.0, ior=1.5, opacity=0.0)
 
     # ---- Room shell (interior x[-3,3] y[-4,4] z[0,3]) --------------------------------
     G = "/root/house"
@@ -317,6 +327,16 @@ def main():
     bind(box_mesh(stage, f"{G}/wall_east_left", (3.0, -4.2, 0.8), (3.2, -1.5, 2.4)), m_wall)
     bind(box_mesh(stage, f"{G}/wall_east_right", (3.0, 1.5, 0.8), (3.2, 4.2, 2.4)), m_wall)
     bind(box_mesh(stage, f"{G}/window_glass", (3.09, -1.5, 0.8), (3.11, 1.5, 2.4)), m_glass)
+    # Sheer curtain over the left part of the window: an open single-sided sheet, so it
+    # becomes thin rough transmission (sunlight diffuses through it into the room).
+    cx, cy0, cy1, cz0, cz1 = 2.95, 0.55, 1.6, 0.7, 2.5
+    bind(make_mesh(stage, f"{G}/sheer_curtain",
+                   [Gf.Vec3f(cx, cy0, cz0), Gf.Vec3f(cx, cy1, cz0), Gf.Vec3f(cx, cy1, cz1), Gf.Vec3f(cx, cy0, cz1)],
+                   [Gf.Vec3f(-1, 0, 0)] * 4, [Gf.Vec2f(0, 0), Gf.Vec2f(1, 0), Gf.Vec2f(1, 1), Gf.Vec2f(0, 1)],
+                   [4], [0, 3, 2, 1]), m_sheer)
+    # Free-standing frosted glass screen (a closed 1 cm box => one pane) in the sun beam:
+    # sunlight crosses it and lands on the floor behind it as a soft patch.
+    bind(box_mesh(stage, f"{G}/frosted_screen", (2.30, -1.40, 0.0), (2.31, -0.50, 1.60)), m_frosted)
 
     # ---- Furniture ------------------------------------------------------------------
     F = "/root/furniture"
