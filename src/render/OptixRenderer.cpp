@@ -297,7 +297,7 @@ void OptixRenderer::freeScene() {
     mem_ = OptixMemoryStats{};
 }
 
-void OptixRenderer::buildScene(const Scene& scene) {
+void OptixRenderer::buildScene(const Scene& scene, LoadProgress* progress) {
     const auto t0 = std::chrono::steady_clock::now();
     freeScene();
 
@@ -434,7 +434,7 @@ void OptixRenderer::buildScene(const Scene& scene) {
     }
     mem_.lightBytes = triLights_.bytes + triLightCdf_.bytes;
 
-    buildAccelerationStructures(scene, geomFlags);
+    buildAccelerationStructures(scene, geomFlags, progress);
 
     params_.tlas            = tlas_;
     params_.meshes          = meshes_.as<GpuMesh>();
@@ -453,7 +453,8 @@ void OptixRenderer::buildScene(const Scene& scene) {
                 mem_.tlasBytes / 1048576.0, numTriLights_);
 }
 
-void OptixRenderer::buildAccelerationStructures(const Scene& scene, const std::vector<uint32_t>& geomFlags) {
+void OptixRenderer::buildAccelerationStructures(const Scene& scene, const std::vector<uint32_t>& geomFlags,
+                                               LoadProgress* progress) {
     const size_t numMeshes = scene.meshes.size();
     gasHandles_.assign(numMeshes, 0);
     gasBuffers_.clear();
@@ -532,6 +533,9 @@ void OptixRenderer::buildAccelerationStructures(const Scene& scene, const std::v
         }
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         i0 = i1;  // 'uncompacted' buffers are released here
+        if (progress)
+            progress->update(float(double(i1) / double(numMeshes)),
+                             "Bottom-level structures: " + std::to_string(i1) + " / " + std::to_string(numMeshes) + " meshes");
     }
     temp.free();
 

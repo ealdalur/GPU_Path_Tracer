@@ -32,7 +32,7 @@ struct RenderSettings {
 
     // --- Display ------------------------------------------------------------
     float      exposureEV = 3.0f;   // -10 .. +10
-    ToneMapper toneMapper = ToneMapper::ACES;
+    ToneMapper toneMapper = ToneMapper::AgX;
 
     // --- Environment --------------------------------------------------------
     float envIntensityScale = 1.0f;
@@ -48,6 +48,7 @@ struct RenderSettings {
     float moveSpeed        = 2.4f;   // scene units / s (scaled by scroll multiplier); set at load from metersPerUnit
     float speedMultiplier  = 1.0f;
     float mouseSensitivity = 0.0022f;
+    float keyLookSpeedDeg  = 90.0f;  // arrow-key pan / tilt rate in deg/s (x2 with Shift)
     bool  vsync            = true;
 };
 

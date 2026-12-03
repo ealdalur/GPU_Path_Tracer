@@ -1,5 +1,6 @@
 #pragma once
 // Floating Dear ImGui + ImPlot HUD: render settings and live telemetry.
+#include "core/LoadProgress.h"
 #include "core/RenderSettings.h"
 
 #include <SDL3/SDL.h>
@@ -64,6 +65,10 @@ public:
     void       beginFrame();
     HudActions draw(RenderSettings& s, const HudStats& stats);
     void       render();
+
+    // Startup screen while a scene loads: file name, overall progress bar, current stage
+    // and what it is working on.  Call between beginFrame() and render().
+    void drawLoadingScreen(const std::string& fileName, const LoadProgress::Snapshot& p);
 
     // Telemetry history (time in seconds).
     void pushSample(double timeSec, double mraysPerSec, double frameMs);

@@ -10,6 +10,7 @@
 //   - UsdLuxDomeLight (equirect .exr, intensity, exposure, transform) with a
 //     GPU-built 2D importance-sampling CDF, UsdLuxDistantLight, emissive meshes
 // ============================================================================
+#include "core/LoadProgress.h"
 #include "scene/Scene.h"
 
 #include <string>
@@ -34,6 +35,12 @@ struct UsdLoadOptions {
     // resolution cap that fits is chosen, so 8 GB GPUs downscale more than 16 GB ones.
     size_t textureBudgetMB = 0;       // 0 = automatic; otherwise explicit path-tracer texture budget
     int    maxTextureSize  = 0;       // 0 = automatic; otherwise force this max resolution (px)
+
+    // Optional progress reporting (the load may run on a worker thread): the loader's
+    // stages fill [progressBegin, progressEnd] of the bar.
+    LoadProgress* progress      = nullptr;
+    float         progressBegin = 0.0f;
+    float         progressEnd   = 1.0f;
 
     static constexpr double kTextureVramShare = 0.45;
     static constexpr double kPreviewVramShare = 0.06;

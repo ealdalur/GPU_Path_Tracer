@@ -33,6 +33,7 @@ __declspec(dllexport) int           AmdPowerXpressRequestHighPerformance = 1;
 #include "ui/HudOverlay.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -40,8 +41,10 @@ __declspec(dllexport) int           AmdPowerXpressRequestHighPerformance = 1;
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace gpt;
@@ -312,38 +315,99 @@ int main(int argc, char** argv) {
         settings.vsync = !cli.noVsync;
         SDL_GL_SetSwapInterval(settings.vsync ? 1 : 0);
 
-        // Show something while loading.
-        glClearColor(0.08f, 0.09f, 0.11f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        SDL_GL_SwapWindow(window);
-        SDL_SetWindowTitle(window, "GPU Path Tracer - loading scene...");
+        HudOverlay hud;
+        if (!hud.initialize(window, glctx)) throw std::runtime_error("ImGui initialisation failed");
+        hud.visible = !cli.hideHud;
 
-        // ---- Scene -------------------------------------------------------------------------
-        Scene scene;
+        // ---- Scene + OptiX build on a worker thread, with a progress screen ----------------
+        // A large stage takes tens of seconds to load.  The window's thread must keep handling
+        // window messages meanwhile (Windows marks a window "Not Responding" after 5 s without
+        // them), so the load runs on a worker thread while this one draws a progress screen.
+        // OpenGL and ImGui stay on this thread; the loader and the OptiX build only use CUDA,
+        // which works from any thread once the device is selected there.
+        const std::string sceneFileName = std::filesystem::path(cli.scenePath).filename().string();
+        LoadProgress      progress;
+        int               titlePercent = -1;
+        auto drawLoadingFrame = [&]() {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(window, &w, &h);
+            if (w <= 0 || h <= 0) {  // minimized: nothing to draw, and no vsync to wait on
+                SDL_Delay(30);
+                return;
+            }
+            const LoadProgress::Snapshot snap = progress.snapshot();
+            glViewport(0, 0, w, h);
+            glClearColor(0.08f, 0.09f, 0.11f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            hud.beginFrame();
+            hud.drawLoadingScreen(sceneFileName, snap);
+            hud.render();
+            SDL_GL_SwapWindow(window);
+            if (!settings.vsync) SDL_Delay(15);
+            const int pct = int(100.0f * snap.overall);
+            if (pct != titlePercent) {
+                titlePercent = pct;
+                const std::string title = "GPU Path Tracer - loading " + sceneFileName + " (" + std::to_string(pct) + "%)";
+                SDL_SetWindowTitle(window, title.c_str());
+            }
+        };
+
+        // Shares of the progress bar: the USD loader, then OptiX, then the GL preview uploads.
+        constexpr float kLoaderEnd = 0.91f, kOptixInitEnd = 0.93f, kOptixBuildEnd = 0.99f;
+        Scene         scene;
+        OptixRenderer optix;
         {
-            UsdLoadOptions lo;
-            lo.envOverride = cli.envPath;
-            lo.transmissionMode = cli.transmissionMode;
-            lo.textureBudgetMB = size_t(cli.textureBudgetMB);
-            lo.maxTextureSize  = cli.maxTextureSize;
-            std::string err;
-            if (!loadUsdScene(cli.scenePath, lo, scene, err)) throw std::runtime_error(err);
+            std::exception_ptr loadError;
+            std::atomic<bool>  loadDone{false};
+            std::thread        loader([&]() {
+                try {
+                    CUDA_CHECK(cudaSetDevice(cudaDevice));  // the CUDA device is per host thread
+                    UsdLoadOptions lo;
+                    lo.envOverride      = cli.envPath;
+                    lo.transmissionMode = cli.transmissionMode;
+                    lo.textureBudgetMB  = size_t(cli.textureBudgetMB);
+                    lo.maxTextureSize   = cli.maxTextureSize;
+                    lo.progress         = &progress;
+                    lo.progressBegin    = 0.0f;
+                    lo.progressEnd      = kLoaderEnd;
+                    std::string err;
+                    if (!loadUsdScene(cli.scenePath, lo, scene, err)) throw std::runtime_error(err);
+                    progress.stage("Initializing OptiX (programs, pipeline, denoiser)", kLoaderEnd, kOptixInitEnd);
+                    optix.initialize();
+                    progress.stage("Building OptiX acceleration structures", kOptixInitEnd, kOptixBuildEnd);
+                    optix.buildScene(scene, &progress);
+                } catch (...) {
+                    loadError = std::current_exception();
+                }
+                loadDone = true;
+            });
+            while (!loadDone) {
+                SDL_Event e;
+                while (SDL_PollEvent(&e)) {
+                    hud.processEvent(e);
+                    const bool quit = e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+                                      (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_ESCAPE);
+                    if (quit) {
+                        // TinyUSDZ can't be interrupted mid-parse: leave without waiting for the loader.
+                        std::printf("Load cancelled.\n");
+                        std::fflush(stdout);
+                        std::_Exit(0);
+                    }
+                }
+                drawLoadingFrame();
+            }
+            loader.join();
+            if (loadError) std::rethrow_exception(loadError);
         }
 
-        // ---- Renderers -----------------------------------------------------------------------
-        OptixRenderer optix;
-        optix.initialize();
-        optix.buildScene(scene);
-
+        // ---- OpenGL preview renderer (GL calls: this thread) ----------------------------------
+        progress.stage("Uploading the OpenGL preview (textures, meshes)", kOptixBuildEnd, 1.0f);
+        drawLoadingFrame();
         GlRasterizer raster;
         {
             std::string err;
             if (!raster.initialize(scene, prop.totalGlobalMem, err)) throw std::runtime_error(err);
         }
-
-        HudOverlay hud;
-        if (!hud.initialize(window, glctx)) throw std::runtime_error("ImGui initialisation failed");
-        hud.visible = !cli.hideHud;
 
         if (cli.maxSpp > 0) settings.maxSpp = std::clamp(cli.maxSpp, 1, 1 << 20);
         if (cli.batchSpp > 0) settings.batchSpp = std::clamp(cli.batchSpp, 1, 256);
@@ -522,7 +586,18 @@ int main(int argc, char** argv) {
             // ---- Fly navigation (Blender style) ---------------------------------------------
             bool moved = false;
             if (!hud.wantsKeyboard() || mouseCaptured) {
-                const bool* ks = SDL_GetKeyboardState(nullptr);
+                const bool* ks    = SDL_GetKeyboardState(nullptr);
+                const bool  boost = ks[SDL_SCANCODE_LSHIFT] || ks[SDL_SCANCODE_RSHIFT];
+                // Arrow keys look around (pan / tilt) for use without a mouse; Shift doubles the rate.
+                const float lookX = float(ks[SDL_SCANCODE_RIGHT]) - float(ks[SDL_SCANCODE_LEFT]);
+                const float lookY = float(ks[SDL_SCANCODE_UP]) - float(ks[SDL_SCANCODE_DOWN]);
+                if (lookX != 0.0f || lookY != 0.0f) {
+                    const float rate = glm::radians(settings.keyLookSpeedDeg) * (boost ? 2.0f : 1.0f) * float(dt);
+                    camera.yaw   += lookX * rate;
+                    camera.pitch += lookY * rate;
+                    camera.clampPitch();
+                    moved = true;
+                }
                 glm::vec3 dir(0.0f);
                 const glm::vec3 fwd = camera.forward(), right = camera.right();
                 if (ks[SDL_SCANCODE_W]) dir += fwd;
@@ -532,7 +607,6 @@ int main(int argc, char** argv) {
                 if (ks[SDL_SCANCODE_E]) dir += glm::vec3(0, 1, 0);
                 if (ks[SDL_SCANCODE_Q]) dir -= glm::vec3(0, 1, 0);
                 if (glm::dot(dir, dir) > 0.0f) {
-                    const bool  boost = ks[SDL_SCANCODE_LSHIFT] || ks[SDL_SCANCODE_RSHIFT];
                     const float speed = settings.moveSpeed * settings.speedMultiplier * (boost ? 4.0f : 1.0f);
                     camera.position += glm::normalize(dir) * speed * float(dt);
                     moved = true;

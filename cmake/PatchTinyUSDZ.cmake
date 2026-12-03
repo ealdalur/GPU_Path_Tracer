@@ -117,3 +117,49 @@ gpt_patch_tinyusdz(stage.cc "GPT_PRIM_PATH_INDEX" "O(1) prim path lookup"
   }
 
   // Brute-force search (no longer reached).\1  for (const auto &parent : _root_nodes) {]=])
+
+# 4) Load progress.  Parsing and the Tydra conversion are single long calls (~25 s for a
+#    500 MB Blender house), so the app can't show what they are doing.  These patches
+#    call an optional C hook, `gpt_tinyusdz_progress_hook`, that the application defines
+#    (src/scene/UsdLoader.cpp):
+#      kind 0: USDC reader starts crate section `what` (Tokens, Fields, ..., BuildLiveFieldSets)
+#      kind 1: USDC reader rebuilt prim `done` of `total`
+#      kind 2: Tydra visits prim `what` (a path) while converting meshes / materials
+#    The hook pointer is null unless the app is loading, so other users pay one test.
+set(_gpt_progress_decl [=[
+
+// GPT_PROGRESS_HOOK: patched by GPU Path Tracer (cmake/PatchTinyUSDZ.cmake).
+// Optional load-progress callback, defined and set by the application.
+extern "C" void (*gpt_tinyusdz_progress_hook)(int kind, const char *what, unsigned long long done,
+                                              unsigned long long total);
+#define GPT_TINYUSDZ_PROGRESS(kind, what, done, total)                                  \
+  do {                                                                                 \
+    if (gpt_tinyusdz_progress_hook) gpt_tinyusdz_progress_hook((kind), (what), (done), (total)); \
+  } while (0)
+]=])
+gpt_patch_tinyusdz(usdc-reader.cc "GPT_PROGRESS_HOOK" "progress hook declaration (USDC)"
+    REPLACE
+    [=[#include "usdc-reader.hh"]=]
+    "#include \"usdc-reader.hh\"${_gpt_progress_decl}")
+gpt_patch_tinyusdz(usdc-reader.cc "GPT_PROGRESS_CRATE" "progress: USDC crate sections"
+    REGEX
+    [=[if [(]!crate_reader->(ReadTokens|ReadStrings|ReadFields|ReadFieldSets|ReadPaths|ReadSpecs|BuildLiveFieldSets)[(][)][)] [{]]=]
+    [=[GPT_TINYUSDZ_PROGRESS(0, "\1", 0, 0); /* GPT_PROGRESS_CRATE */ if (!crate_reader->\1()) {]=])
+gpt_patch_tinyusdz(usdc-reader.cc "GPT_PROGRESS_PRIMS" "progress: USDC prim reconstruction"
+    REGEX
+    [=[(bool USDCReader::Impl::ReconstructPrimRecursively[(][^{]*Stage [*]stage[)] [{])]=]
+    [=[\1
+  { /* GPT_PROGRESS_PRIMS */
+    static thread_local unsigned long long gpt_done = 0;
+    if (parent < 0) gpt_done = 0;
+    GPT_TINYUSDZ_PROGRESS(1, "", ++gpt_done, (unsigned long long)_nodes.size());
+  }]=])
+gpt_patch_tinyusdz(tydra/render-data.cc "GPT_PROGRESS_HOOK" "progress hook declaration (Tydra)"
+    REPLACE
+    [=[#include "tydra/shader-network.hh"]=]
+    "#include \"tydra/shader-network.hh\"${_gpt_progress_decl}")
+gpt_patch_tinyusdz(tydra/render-data.cc "GPT_PROGRESS_TYDRA" "progress: Tydra prim visits"
+    REGEX
+    [=[(bool MeshVisitor[(]const tinyusdz::Path &abs_path, const tinyusdz::Prim &prim,[^{]*std::string [*]err[)] [{])]=]
+    [=[\1
+  GPT_TINYUSDZ_PROGRESS(2, abs_path.full_path_name().c_str(), 0, 0); /* GPT_PROGRESS_TYDRA */]=])

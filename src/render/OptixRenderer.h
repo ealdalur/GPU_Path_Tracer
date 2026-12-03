@@ -6,6 +6,7 @@
 //   - batched progressive accumulation, AOV resolve, AI denoiser, tone mapping
 // ============================================================================
 #include "core/Camera.h"
+#include "core/LoadProgress.h"
 #include "core/RenderSettings.h"
 #include "render/OptixDenoiserWrapper.h"
 #include "scene/Scene.h"
@@ -56,7 +57,8 @@ public:
     OptixRenderer& operator=(const OptixRenderer&) = delete;
 
     void initialize();                     // OptiX context, module, pipeline, SBT, denoiser
-    void buildScene(const Scene& scene);   // BLAS/TLAS, geometry, materials, emissive triangles
+    // BLAS/TLAS, geometry, materials, emissive triangles.  Reports BLAS progress if given.
+    void buildScene(const Scene& scene, LoadProgress* progress = nullptr);
     void updateLighting(const Scene& scene, const RenderSettings& s);
     void resize(int width, int height);
 
@@ -81,7 +83,8 @@ public:
 private:
     void createModuleAndPipeline();
     void buildSbt();
-    void buildAccelerationStructures(const Scene& scene, const std::vector<uint32_t>& meshGeometryFlags);
+    void buildAccelerationStructures(const Scene& scene, const std::vector<uint32_t>& meshGeometryFlags,
+                                     LoadProgress* progress);
     void freeScene();
     void freeFrame();
 

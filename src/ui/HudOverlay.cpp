@@ -70,6 +70,39 @@ void HudOverlay::beginFrame() {
     ImGui::NewFrame();
 }
 
+void HudOverlay::drawLoadingScreen(const std::string& fileName, const LoadProgress::Snapshot& p) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float          em = ImGui::GetFontSize();
+    const float          w  = std::min(vp->WorkSize.x * 0.8f, 46.0f * em);
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(w, 0.0f), ImGuiCond_Always);
+    ImGui::Begin("##loading", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::Text("Loading %s", fileName.c_str());
+    ImGui::Spacing();
+    char pct[16];
+    std::snprintf(pct, sizeof(pct), "%.0f%%", 100.0f * p.overall);
+    ImGui::ProgressBar(p.overall, ImVec2(-1.0f, 0.0f), pct);
+    ImGui::Spacing();
+    ImGui::Text("%s", p.title.empty() ? "Starting..." : p.title.c_str());
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%.1f s)", p.stageElapsed);
+    // The detail line changes many times a second; clip it to one line so the box keeps its size.
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::PushClipRect(ImGui::GetCursorScreenPos(),
+                        ImVec2(ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x,
+                               ImGui::GetCursorScreenPos().y + ImGui::GetTextLineHeightWithSpacing()),
+                        true);
+    ImGui::TextUnformatted(p.detail.empty() ? " " : p.detail.c_str());
+    ImGui::PopClipRect();
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+    ImGui::TextDisabled("Elapsed %.1f s", p.elapsed);
+    ImGui::End();
+}
+
 void HudOverlay::render() {
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -187,11 +220,12 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
         ImGui::SliderFloat("Fly speed (units/s)", &s.moveSpeed, 0.01f, 100.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Speed multiplier", &s.speedMultiplier, 0.05f, 50.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Mouse sensitivity", &s.mouseSensitivity, 0.0005f, 0.01f, "%.4f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Arrow-key look (deg/s)", &s.keyLookSpeedDeg, 10.0f, 360.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Live pos epsilon", &s.livePosEpsilon, 0.0f, 0.1f, "%.4f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Live rot epsilon (deg)", &s.liveRotEpsilon, 0.0f, 2.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
         ImGui::TextDisabled("RMB hold / Tab / Shift+~ : capture mouse   WASD QE : fly\n"
-                            "Scroll : speed   Shift : x4 boost   T / L / R : modes\n"
-                            "+ / - : exposure   F12 : screenshot   Esc : quit");
+                            "Arrow keys : pan / tilt   Scroll : speed   Shift : x4 boost\n"
+                            "T / L / R : modes   + / - : exposure   F12 : screenshot   Esc : quit");
     }
 
     // ---- Telemetry ---------------------------------------------------------------------------

@@ -103,7 +103,7 @@ GPU_Path_Tracer.exe path\to\house_scene.usdc
 | `--max-texture-size <n>` | Force the max texture resolution in px instead of choosing it from the budget |
 | `--transmission auto\|thin\|solid` | How transmissive pieces render: decided per piece by shape (default), always thin, always solid (see §5) |
 | `--usd-camera <name\|n>` | Start from a USD camera (prim name or index; an unknown name lists them). Its `userProperties:ev_exposure` sets the exposure unless `--exposure` is given. The HUD's **USD Camera** list switches cameras at run time |
-| `--tonemap aces\|agx\|linear` | Tone mapper (default ACES) |
+| `--tonemap agx\|aces\|linear` | Tone mapper (default AgX) |
 | `--camera ex,ey,ez,tx,ty,tz` | Start camera: eye position and look-at target in the stage's own coordinates (as authored, e.g. Z-up), overriding the USD camera |
 | `--no-denoise` | Start with the denoiser off (raw path-traced output) |
 | `--no-vsync`, `--hide-hud` | |
@@ -123,6 +123,7 @@ Set `GPT_USD_DEBUG=1` to print the prim tree, light parameters and so on while l
 |---|---|
 | **RMB hold**, **Tab** or **Shift + ~** | Capture the mouse for fly-look (release the button, or press Tab / Shift + ~ again) |
 | `W`/`S`, `A`/`D`, `Q`/`E` | Forward/back along the view, strafe, world down/up |
+| Arrow keys | Pan (left / right) and tilt (up / down) without a mouse, 90°/s (×2 with `Shift`; rate in the HUD) |
 | Mouse wheel / `Shift` | Fly-speed multiplier / ×4 boost |
 | `T`, `L`, `R` | Progressive, Live (toggle), Raster |
 | `F1` / `H` | Toggle the HUD |
@@ -130,7 +131,7 @@ Set `GPT_USD_DEBUG=1` to print the prim tree, light parameters and so on while l
 | `F12` | Screenshot (`screenshot_<time>.png`) |
 | `Esc` | Quit |
 
-The HUD exposes `max_spp` (16–16384), `batch_spp` (1–256), `denoise_spp` (16–1024) with **Denoise Now** and **Show Denoised vs. Raw**, exposure (−10…+10 EV, applied in the tone-map kernel without re-tracing), ACES / AgX / linear tone mapping, max bounces (2–16), firefly clamp, the Live-mode position and rotation thresholds, dome intensity and rotation, and a launch-time budget. Telemetry shows a VRAM bar plus an ImPlot graph of Mrays/s and frame/batch time.
+The HUD exposes `max_spp` (16–16384), `batch_spp` (1–256), `denoise_spp` (16–1024) with **Denoise Now** and **Show Denoised vs. Raw**, exposure (−10…+10 EV, applied in the tone-map kernel without re-tracing), AgX (default) / ACES / linear tone mapping, max bounces (2–16), firefly clamp, the Live-mode position and rotation thresholds, dome intensity and rotation, and a launch-time budget. Telemetry shows a VRAM bar plus an ImPlot graph of Mrays/s and frame/batch time.
 
 ### A test scene
 
@@ -259,6 +260,10 @@ The scene summary then reports how many textures were downsized: `<n> of <total>
 
 Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR is always kept at full resolution.
 
+**Loading screen.** The scene loads on a worker thread while the window's thread keeps handling window messages, so Windows never marks the window "Not Responding". It draws a progress bar with the current stage ("Parsing the USD file", "Converting meshes and materials (Tydra)", "Decoding and uploading textures", ...), the item being worked on (crate section, prim *n* / *N* and its path, texture file, mesh) and the elapsed time. The window title shows the percentage too. Each stage's share of the bar comes from measured timings of a large Blender export, so the bar moves roughly in proportion to time. The OptiX setup and BVH build also run on the worker. Only the OpenGL preview upload (about 0.3 s) runs on the window thread. Closing the window or pressing Esc during the load quits immediately.
+
+**Tone mapping.** *AgX* (the default) compresses highlights in a log encoding and lets very bright colours desaturate towards white, as film and cameras do, so sunlit walls and skies keep their hue. *ACES* (Stephen Hill's fit of the ACES RRT + sRGB ODT) has more contrast and saturation, but bright saturated colours shift hue (orange skin turns yellow, blue skies cyan). *Linear* only clamps.
+
 **Warnings.** Repeated USD/Tydra warnings are collapsed into one line each with a count; at most 25 distinct warnings are printed.
 
 **Light transport.**
@@ -279,6 +284,7 @@ Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR 
 
 **TinyUSDZ v0.9.1 workarounds**
 * `cmake/PatchTinyUSDZ.cmake` edits the downloaded `crate-reader.cc` at configure time (idempotent). A prim and a property that share a name under the same parent no longer break `.usdc` loading with "Invalid path index". This happens with a PointInstancer's `rel prototypes` next to a `prototypes` scope, which is the layout Blender writes. If the expected code isn't found, for example after changing `TINYUSDZ_GIT_TAG`, configure prints a **warning** instead of failing silently.
+* The same script adds a load-progress hook (`gpt_tinyusdz_progress_hook`, defined in `UsdLoader.cpp`) to `usdc-reader.cc` (each crate section, each rebuilt prim) and `tydra/render-data.cc` (each prim Tydra visits). Without it, parsing and the Tydra conversion are single calls of tens of seconds with no way to show what they are doing.
 * In the loader, some `DomeLight` and `DistantLight` inputs are read from the prim's generic property table when TinyUSDZ doesn't map them (only their default values; animated values are ignored):
   * `DomeLight`: `inputs:texture:file`, `exposure`, `intensity`, `color`
   * `DistantLight`: `intensity`, `color`, `exposure`, `angle`

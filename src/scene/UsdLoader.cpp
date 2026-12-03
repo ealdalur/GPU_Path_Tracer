@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <thread>
@@ -33,6 +34,68 @@
 namespace fs = std::filesystem;
 namespace tu = tinyusdz;
 namespace ty = tinyusdz::tydra;
+
+// ---------------------------------------------------------------------------
+//  TinyUSDZ load progress
+// ---------------------------------------------------------------------------
+// cmake/PatchTinyUSDZ.cmake makes the USDC reader and Tydra call this hook (null when no
+// load is reporting progress).  kind 0: crate section `what` starts; 1: USDC prim `done`
+// of `total` rebuilt; 2: Tydra visits prim `what`.
+namespace {
+struct TinyUsdzProgressState {
+    gpt::LoadProgress* progress = nullptr;
+    int                section  = 0;   // crate sections started in this file
+    unsigned long long tydraVisited = 0, tydraTotal = 0;
+};
+TinyUsdzProgressState g_tinyusdzProgress;
+
+// Share of the parse stage spent reading crate sections (BuildLiveFieldSets unpacks every
+// field value); the rest is rebuilding prims.  Measured on a 500 MB Blender house.
+constexpr float kCrateSectionsShare = 0.20f;
+constexpr int   kCrateSections      = 7;  // ReadTokens ... ReadSpecs, BuildLiveFieldSets
+}  // namespace
+
+extern "C" {
+void (*gpt_tinyusdz_progress_hook)(int kind, const char* what, unsigned long long done,
+                                   unsigned long long total) = nullptr;
+
+static void gptTinyusdzProgress(int kind, const char* what, unsigned long long done, unsigned long long total) {
+    TinyUsdzProgressState& g = g_tinyusdzProgress;
+    if (!g.progress) return;
+    char line[512];
+    switch (kind) {
+        case 0: {  // a crate section starts
+            static const std::pair<const char*, const char*> kNames[] = {
+                {"ReadTokens", "tokens"},           {"ReadStrings", "strings"}, {"ReadFields", "fields"},
+                {"ReadFieldSets", "field sets"},    {"ReadPaths", "paths"},     {"ReadSpecs", "specs"},
+                {"BuildLiveFieldSets", "unpacking property values"}};
+            const char* name = what;
+            for (const auto& n : kNames)
+                if (std::strcmp(what, n.first) == 0) name = n.second;
+            if (std::strcmp(what, "ReadTokens") == 0) g.section = 0;  // first section of a file
+            const float f = kCrateSectionsShare * float(std::min(g.section, kCrateSections)) / kCrateSections;
+            ++g.section;
+            std::snprintf(line, sizeof(line), "Reading the binary (crate) file: %s", name);
+            g.progress->update(f, line);
+            break;
+        }
+        case 1:  // a prim was rebuilt
+            if (total > 0 && (done == total || g.progress->due())) {
+                std::snprintf(line, sizeof(line), "Building prims: %llu / %llu", done, total);
+                g.progress->update(kCrateSectionsShare + (1.0f - kCrateSectionsShare) * float(double(done) / double(total)), line);
+            }
+            break;
+        case 2:  // Tydra visits a prim
+            ++g.tydraVisited;
+            if (g.tydraTotal > 0 && g.progress->due()) {
+                std::snprintf(line, sizeof(line), "Prim %llu / %llu: %s", g.tydraVisited, g.tydraTotal, what ? what : "");
+                g.progress->update(float(double(g.tydraVisited) / double(g.tydraTotal)), line);
+            }
+            break;
+        default: break;
+    }
+}
+}  // extern "C"
 
 namespace gpt {
 namespace {
@@ -138,11 +201,31 @@ struct PhaseTimer {
     std::vector<std::pair<std::string, double>> rows;
     std::string       current;
     Clock::time_point last = Clock::now();
-    void next(const std::string& name) {
+    // Progress screen: the loader's stages fill [barBegin, barEnd] of the bar.
+    LoadProgress* progress = nullptr;
+    float         barBegin = 0.0f, barEnd = 1.0f;
+    float         reached  = 0.0f;  // loader-relative share of the bar used so far
+
+    // name: row of the printed breakdown.  label: what the progress screen says.  weight:
+    // rough share of the whole load (measured on a 500 MB Blender house) - the size of the
+    // stage's slice of the progress bar.
+    void next(const std::string& name, const std::string& label = {}, float weight = 0.0f) {
         const auto t = Clock::now();
         if (!current.empty()) rows.emplace_back(current, std::chrono::duration<double>(t - last).count());
         current = name;
         last    = t;
+        if (progress && !name.empty()) {
+            const float b = reached, e = std::min(1.0f, reached + weight);
+            reached = e;
+            progress->stage(label.empty() ? name : label, barBegin + (barEnd - barBegin) * b,
+                            barBegin + (barEnd - barBegin) * e);
+        }
+    }
+    // Progress within the current stage, throttled; `detail` is only formatted when shown.
+    template <class DetailFn>
+    void update(size_t done, size_t total, DetailFn&& detail) {
+        if (!progress || total == 0 || (done + 1 < total && !progress->due())) return;
+        progress->update(float(double(done) / double(total)), detail());
     }
     void print() const {
         double total = 0.0;
@@ -180,12 +263,19 @@ bool loadComposedStage(const std::string& path, tu::Stage& stage, tu::Layer& com
     // Parse once as a stage.  This keeps prim types that TinyUSDZ's composition path
     // cannot reconstruct (e.g. PointInstancer) and is all that's needed for files
     // without composition arcs - the common case for Blender exports.
-    timer.next("parse USD");
+    {
+        std::error_code ec;
+        const auto bytes = fs::file_size(fromUtf8(path), ec);
+        char label[256];
+        std::snprintf(label, sizeof(label), ec ? "Parsing the USD file" : "Parsing the USD file (%.0f MB)",
+                      ec ? 0.0 : double(bytes) / (1024.0 * 1024.0));
+        timer.next("parse USD", label, 0.25f);
+    }
     if (!tu::LoadUSDFromFile(path, &stage, &warn, &err)) return false;
     if (tu::IsUSDZ(path) || !stageHasCompositionArcs(stage)) return true;
 
     // Composition needed: re-read as a layer and resolve the arcs.
-    timer.next("composition (re-parse as layer)");
+    timer.next("composition (re-parse as layer)", "Resolving composition (references, payloads, sublayers)", 0.10f);
     tu::Layer root;
     std::string lerr;
     if (!tu::LoadLayerFromFile(path, &root, &warn, &lerr)) {
@@ -950,8 +1040,10 @@ unsigned textureDecodeThreads(size_t count) {
     return unsigned(std::max<size_t>(1, std::min<size_t>({size_t(hw), size_t(8), count})));
 }
 
+// onDone(i) is called (from any of the threads) after texture i is decoded.
 std::vector<DecodedTexture> decodeTexturesParallel(const std::vector<TextureKey>& keys, int textureCap,
-                                                   int previewCap, unsigned threads) {
+                                                   int previewCap, unsigned threads,
+                                                   const std::function<void(size_t)>& onDone) {
     std::vector<DecodedTexture> results(keys.size());
     int device = 0;
     cudaGetDevice(&device);
@@ -968,6 +1060,7 @@ std::vector<DecodedTexture> decodeTexturesParallel(const std::vector<TextureKey>
                 r.image.reset();
                 r.error = std::string("texture '") + keys[i].first + "': " + e.what();
             }
+            if (onDone) onDone(i);
         }
     };
     std::vector<std::thread> pool;
@@ -1061,6 +1154,18 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     tu::Stage stage;
     tu::Layer composedLayer;
     PhaseTimer timer;
+    timer.progress = opt.progress;
+    timer.barBegin = opt.progressBegin;
+    timer.barEnd   = opt.progressEnd;
+    g_tinyusdzProgress          = {};
+    g_tinyusdzProgress.progress = opt.progress;
+    gpt_tinyusdz_progress_hook  = opt.progress ? &gptTinyusdzProgress : nullptr;
+    struct HookReset {
+        ~HookReset() {
+            gpt_tinyusdz_progress_hook  = nullptr;
+            g_tinyusdzProgress.progress = nullptr;
+        }
+    } hookReset;
     if (!loadComposedStage(path, stage, composedLayer, warn, err, timer)) {
         err = "TinyUSDZ failed to load '" + path + "':\n" + err;
         return false;
@@ -1068,9 +1173,19 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     const std::string baseDir = tu::io::GetBaseDir(path);
 
     // ---- 2. Tydra render scene (triangulated, single-indexed meshes) -------------
-    timer.next("Tydra RenderScene conversion");
+    timer.next("Tydra RenderScene conversion", "Converting meshes and materials (Tydra)", 0.56f);
     ty::RenderScene rs;
     {
+        struct Counter {
+            static unsigned long long prims(const tu::Prim& p) {
+                unsigned long long n = 1;
+                for (const auto& c : p.children()) n += prims(c);
+                return n;
+            }
+        };
+        g_tinyusdzProgress.tydraVisited = 0;
+        g_tinyusdzProgress.tydraTotal   = 0;
+        for (const auto& root : stage.root_prims()) g_tinyusdzProgress.tydraTotal += Counter::prims(root);
         ty::RenderSceneConverterEnv cenv(stage);
         cenv.mesh_config.triangulate                    = true;
         cenv.mesh_config.build_vertex_indices           = true;
@@ -1106,9 +1221,15 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     std::map<TextureKey, TextureInfo> plannedTextures;
     {
         // Pass 1: find every texture the materials use and read just the image headers.
-        timer.next("texture plan (image headers)");
+        timer.next("texture plan (image headers)", "Reading texture headers", 0.02f);
         MaterialBuilder planner(rs, scene, opt, staging, warn, baseDir, /*planOnly*/ true);
-        for (const auto& m : rs.materials) planner.build(m);
+        for (size_t i = 0; i < rs.materials.size(); ++i) {
+            timer.update(i, rs.materials.size(), [&] {
+                return "Material " + std::to_string(i + 1) + " / " + std::to_string(rs.materials.size()) + ": " +
+                       rs.materials[i].name;
+            });
+            planner.build(rs.materials[i]);
+        }
         plannedTextures = planner.plannedTextures();
         budget = planTextureBudget(plannedTextures, opt);
         if (opt.verbose) {
@@ -1142,8 +1263,16 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
             return ia.bytesAt(ia.width, ia.height) > ib.bytesAt(ib.width, ib.height);
         });
         const unsigned threads = textureDecodeThreads(keys.size());
-        timer.next("texture decode/upload (" + std::to_string(threads) + " threads)");
-        auto decoded = decodeTexturesParallel(keys, budget.textureCap, budget.previewCap, threads);
+        timer.next("texture decode/upload (" + std::to_string(threads) + " threads)",
+                   "Decoding and uploading textures (" + std::to_string(threads) + " threads)", 0.11f);
+        std::atomic<size_t> texturesDone{0};
+        auto decoded = decodeTexturesParallel(keys, budget.textureCap, budget.previewCap, threads, [&](size_t i) {
+            const size_t done = ++texturesDone;
+            timer.update(done, keys.size(), [&] {
+                return "Texture " + std::to_string(done) + " / " + std::to_string(keys.size()) + ": " +
+                       toUtf8(fromUtf8(keys[i].first).filename());
+            });
+        });
         // Keep the scene's image order deterministic (sorted by file), independent of thread timing.
         std::vector<size_t> order(keys.size());
         std::iota(order.begin(), order.end(), size_t(0));
@@ -1163,7 +1292,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
             mb.addPreloaded(keys[i], index, d.sourceChannels);
         }
     }
-    timer.next("materials");
+    timer.next("materials", "Building materials");
     std::vector<uint32_t> materialRemap(rs.materials.size());
     for (size_t i = 0; i < rs.materials.size(); ++i) {
         materialRemap[i] = uint32_t(scene.materials.size());
@@ -1179,7 +1308,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 4. Lights, cameras and point instancers from the Xform hierarchy -------
-    timer.next("xform hierarchy / lights");
+    timer.next("xform hierarchy / lights", "Reading transforms, lights and cameras");
     StageInfo info;
     {
         ty::XformNode root;
@@ -1188,10 +1317,13 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 5. Meshes (de-duplicated by content => shared BLAS) ---------------------
-    timer.next("mesh extraction + de-dup");
+    timer.next("mesh extraction + de-dup", "Extracting meshes and finding duplicates (instancing)", 0.04f);
     std::vector<int> tydraToMesh(rs.meshes.size(), -1);
     std::unordered_multimap<uint64_t, uint32_t> byHash;
     for (size_t i = 0; i < rs.meshes.size(); ++i) {
+        timer.update(i, rs.meshes.size(), [&] {
+            return "Mesh " + std::to_string(i + 1) + " / " + std::to_string(rs.meshes.size()) + ": " + rs.meshes[i].abs_path;
+        });
         Mesh m;
         if (!extractMesh(rs.meshes[i], materialRemap, defaultMaterial, m, warn)) continue;
         int found = -1;
@@ -1398,7 +1530,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 6. Camera --------------------------------------------------------------------
-    timer.next("camera");
+    timer.next("camera", "Reading cameras");
     for (const CameraInfo& c : info.cameras) {
         const glm::mat4 w = C * c.world;
         SceneCamera sc;
@@ -1431,7 +1563,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 7. Lights -----------------------------------------------------------------------
-    timer.next("environment (EXR + CDF)");
+    timer.next("environment (EXR + CDF)", "Loading the sky (EXR) and building its sampling tables", 0.01f);
     for (DistantLight L : info.distant) {
         L.direction = glm::normalize(C3 * L.direction);
         scene.distantLights.push_back(L);
@@ -1464,7 +1596,7 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
     }
 
     // ---- 8. Statistics ------------------------------------------------------------------
-    timer.next("statistics");
+    timer.next("statistics", "Computing statistics");
     scene.computeBounds();
     for (const auto& m : scene.meshes) scene.stats.uniqueTriangles += m.triangleCount();
     for (const auto& inst : scene.instances) {
