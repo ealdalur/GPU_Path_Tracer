@@ -100,6 +100,11 @@ private:
     glm::vec4 sunDisc_{0, 1, 0, 2};   // direction, cos(half angle); w > 1 = no disc
     glm::vec3 sunDiscRadiance_{0.0f};
 
+    // Unshadowed preview lights: local lights and the distant lights after the first
+    std::vector<glm::vec4> ptPos_, ptDir_;
+    std::vector<glm::vec3> ptI_;
+    std::vector<glm::vec2> ptSpot_;
+
     // Interop
     GLuint pbo_ = 0, dispTex_ = 0;
     int    dispW_ = 0, dispH_ = 0;

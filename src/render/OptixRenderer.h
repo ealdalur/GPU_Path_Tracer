@@ -111,6 +111,8 @@ private:
     DeviceBuffer positions_, normals_, uvs_, indices_, triMaterial_, triLightLocal_;
     DeviceBuffer meshes_, instances_, materials_, textures_, triLights_, triLightCdf_;
     uint32_t     numTriLights_ = 0;
+    DeviceBuffer localLights_;
+    bool         warnedDistant_ = false;
 
     // Frame
     int          width_ = 0, height_ = 0;

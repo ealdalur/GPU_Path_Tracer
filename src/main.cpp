@@ -653,6 +653,10 @@ int main(int argc, char** argv) {
                     const float speed = settings.moveSpeed * settings.speedMultiplier * (boost ? 4.0f : 1.0f);
                     camera.position += glm::normalize(dir) * speed * float(dt);
                     moved = true;
+                    // A USD camera's clip start (e.g. 1.27 m to look through a wall from behind
+                    // it) belongs to its position: once the camera moves, clip at 5 cm at most.
+                    const float navNear = float(0.05 / (scene.metersPerUnit > 0.0 ? scene.metersPerUnit : 1.0));
+                    if (camera.nearPlane > navNear) camera.nearPlane = navNear;
                 }
             }
             // Mode 2 auto-interrupt: any navigation drops back to the rasterizer immediately.

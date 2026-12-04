@@ -1,6 +1,7 @@
 #include "scene/Scene.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace gpt {
@@ -21,6 +22,22 @@ void EnvironmentLight::releaseDevice() {
 }
 
 EnvironmentLight::~EnvironmentLight() { releaseDevice(); }
+
+// A Lambertian emitter of radiance L and area A emits pi * L * A (one-sided rect / disk,
+// or a sphere whose area is its whole surface); a point of intensity I emits 4 pi I.  A spot
+// cone keeps the fraction of that inside the cone (softness ignored).
+float LocalLight::power() const {
+    const float lum = std::max(0.2126f * radiance.x + 0.7152f * radiance.y + 0.0722f * radiance.z, 0.0f);
+    const float pi  = 3.14159265f;
+    float flux = type == Point ? 4.0f * pi * lum : pi * lum * area;
+    if (spot) {
+        const float c = std::cos(std::clamp(coneAngleDeg, 0.0f, 180.0f) * pi / 180.0f);
+        // Fraction of the emission within the cone: uniform over the sphere (sphere, point)
+        // or cosine-weighted over the hemisphere (rect, disk; only the part in front counts).
+        flux *= (type == Rect || type == Disk) ? (c > 0.0f ? 1.0f - c * c : 1.0f) : 0.5f * (1.0f - c);
+    }
+    return flux;
+}
 
 void Scene::computeBounds() {
     glm::vec3 lo(std::numeric_limits<float>::max());

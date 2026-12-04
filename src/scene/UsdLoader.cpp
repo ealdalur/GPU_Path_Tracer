@@ -14,6 +14,7 @@
 #include "usdLux.hh"
 #include "value-types.hh"
 
+#include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 
@@ -29,6 +30,7 @@
 #include <map>
 #include <numeric>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 
 namespace fs = std::filesystem;
@@ -527,6 +529,8 @@ struct CameraInfo {
 
 struct StageInfo {
     std::vector<CameraInfo>           cameras;   // stage order
+    std::vector<LocalLight>           local;     // rect / disk / sphere lights, stage space
+    std::string                       lightWarn; // unsupported light features (one line each)
     std::unordered_map<std::string, float> exposureByPath;  // Xform prims with userProperties:ev_exposure
     std::unordered_map<std::string, glm::mat4> worldByPath;
     DomeInfo                          dome;
@@ -557,6 +561,134 @@ template <typename AttrT, typename T>
 void getFallback(const AttrT& attr, T& out) {
     T v;
     if (attr.get_value().get(kTime, &v)) out = v;
+}
+
+// UsdLux colorTemperature: the Planckian locus (Kang et al. 2002 approximation of the CIE
+// 1931 xy chromaticity, 1667 K .. 25000 K) in linear Rec.709, normalised to luminance 1 -
+// the same normalisation as UsdLuxBlackbodyTemperatureAsRgb.
+glm::vec3 blackbodyRgb(float kelvin) {
+    const double T = std::clamp(double(kelvin), 1667.0, 25000.0);
+    const double t = 1e3 / T, t2 = t * t, t3 = t2 * t;
+    const double x = T <= 4000.0 ? -0.2661239 * t3 - 0.2343589 * t2 + 0.8776956 * t + 0.179910
+                                 : -3.0258469 * t3 + 2.1070379 * t2 + 0.2226347 * t + 0.240390;
+    const double x2 = x * x, x3 = x2 * x;
+    const double y = T <= 2222.0   ? -1.1063814 * x3 - 1.34811020 * x2 + 2.18555832 * x - 0.20219683
+                     : T <= 4000.0 ? -0.9549476 * x3 - 1.37418593 * x2 + 2.09137015 * x - 0.16748867
+                                   : 3.0817580 * x3 - 5.87338670 * x2 + 3.75112997 * x - 0.37001483;
+    const double X = x / y, Y = 1.0, Z = (1.0 - x - y) / y;
+    glm::vec3 c(float(3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z),
+                float(-0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z),
+                float(0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z));
+    c = glm::max(c, glm::vec3(0.0f));
+    const float lum = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+    return lum > 0.0f ? c / lum : glm::vec3(1.0f);
+}
+
+// Shared UsdLuxLightAPI inputs: color * intensity * 2^exposure (* blackbody colour when
+// enableColorTemperature), and normalize.  The schema members are used when TinyUSDZ
+// parsed them, the raw inputs:* properties otherwise.
+template <typename LightT>
+glm::vec3 lightEmission(const LightT& l, bool* normalizeOut = nullptr) {
+    float intensity = 1.0f, exposure = 0.0f, kelvin = 6500.0f;
+    bool  useKelvin = false, normalize = false;
+    tu::value::color3f c{};
+    c[0] = c[1] = c[2] = 1.0f;
+    getFallback(l.intensity, intensity);
+    getFallback(l.exposure, exposure);
+    getFallback(l.color, c);
+    getFallback(l.colorTemperature, kelvin);
+    getFallback(l.enableColorTemperature, useKelvin);
+    getFallback(l.normalize, normalize);
+    if (!l.intensity.authored()) getRawProp(l.props, "inputs:intensity", intensity);
+    if (!l.exposure.authored()) getRawProp(l.props, "inputs:exposure", exposure);
+    if (!l.color.authored()) getRawProp(l.props, "inputs:color", c);
+    if (!l.colorTemperature.authored()) getRawProp(l.props, "inputs:colorTemperature", kelvin);
+    if (!l.enableColorTemperature.authored()) getRawProp(l.props, "inputs:enableColorTemperature", useKelvin);
+    if (!l.normalize.authored()) getRawProp(l.props, "inputs:normalize", normalize);
+    if (normalizeOut) *normalizeOut = normalize;
+    glm::vec3 col(c[0], c[1], c[2]);
+    if (useKelvin) col *= blackbodyRgb(kelvin);
+    return col * intensity * std::exp2(exposure);
+}
+
+template <typename LightT>
+float lightFloatInput(const LightT& l, const tu::TypedAttributeWithFallback<tu::Animatable<float>>& attr,
+                      const char* rawName, float fallback) {
+    float v = fallback;
+    getFallback(attr, v);
+    if (!attr.authored()) getRawProp(l.props, rawName, v);
+    return v;
+}
+
+// RectLight / DiskLight / SphereLight -> LocalLight in stage space.  The light's own frame:
+// rect width along X, height along Y, emitting towards -Z; disk the same with a radius;
+// sphere radius scaled by the mean of the axis scales.  A sphere of (near) zero radius is a
+// point light; treatAsPoint on a sphere with a real radius is only a hint (UsdLux lets area-light
+// renderers ignore it), so that one keeps its size - same power, softer shadows.
+template <typename LightT>
+void addLocalLight(const LightT& l, LocalLight::Type type, const std::string& path, const glm::mat4& world,
+                   StageInfo& info) {
+    LocalLight L;
+    L.type = type;
+    L.name = path;
+    bool normalize = false;
+    const glm::vec3 emission = lightEmission(l, &normalize);
+    const glm::mat3 M(world);
+    const float sx = glm::length(M[0]), sy = glm::length(M[1]), sz = glm::length(M[2]);
+    L.center = glm::vec3(world[3]);
+    L.axisU  = sx > 0.0f ? M[0] / sx : glm::vec3(1, 0, 0);
+    L.axisV  = sy > 0.0f ? M[1] / sy : glm::vec3(0, 1, 0);
+    L.normal = glm::normalize(glm::inverseTranspose(M) * glm::vec3(0, 0, -1));
+    if constexpr (std::is_same_v<LightT, tu::RectLight>) {
+        L.halfU = 0.5f * lightFloatInput(l, l.width, "inputs:width", 1.0f) * sx;
+        L.halfV = 0.5f * lightFloatInput(l, l.height, "inputs:height", 1.0f) * sy;
+        L.area  = 4.0f * L.halfU * L.halfV;
+        if (l.file.authored() || l.props.count("inputs:texture:file"))
+            info.lightWarn += "RectLight " + path + ": inputs:texture:file is not supported (uniform emission)\n";
+    } else if constexpr (std::is_same_v<LightT, tu::DiskLight>) {
+        L.halfU = lightFloatInput(l, l.radius, "inputs:radius", 0.5f) * 0.5f * (sx + sy);
+        L.area  = glm::pi<float>() * L.halfU * L.halfU;
+    } else {
+        L.radius = lightFloatInput(l, l.radius, "inputs:radius", 0.5f) * (sx + sy + sz) / 3.0f;
+        L.area   = 4.0f * glm::pi<float>() * L.radius * L.radius;
+    }
+
+    // UsdLuxShapingAPI: the cone (spot) is supported; focus and IES profiles are not.
+    float coneAngle = 90.0f, softness = 0.0f;
+    const bool cone = getRawProp(l.props, "inputs:shaping:cone:angle", coneAngle) ||
+                      getRawProp(l.props, "shaping:cone:angle", coneAngle);
+    if (!getRawProp(l.props, "inputs:shaping:cone:softness", softness))
+        getRawProp(l.props, "shaping:cone:softness", softness);
+    if (cone && coneAngle < 180.0f) {
+        L.spot         = true;
+        L.spotAxis     = L.normal;  // the light's local -Z
+        L.coneAngleDeg = std::max(coneAngle, 0.0f);
+        L.coneSoftness = std::clamp(softness, 0.0f, 1.0f);
+    }
+    for (const char* unsupported : {"inputs:shaping:focus", "inputs:shaping:ies:file", "shaping:focus", "shaping:ies:file"})
+        if (l.props.count(unsupported))
+            info.lightWarn += path + ": " + unsupported + " (UsdLuxShapingAPI) is not supported (ignored)\n";
+
+    if constexpr (std::is_same_v<LightT, tu::SphereLight>) {
+        if (L.radius <= 1e-6f) {
+            // Delta point light (treatAsPoint, or radius 0), radiant intensity I = flux / 4 pi.
+            // With normalize a sphere's flux is pi * intensity whatever its radius, so
+            // I = emission / 4 - how Blender writes a point / spot light of P watts
+            // (intensity = P / pi).  Without normalize a zero-radius sphere would emit nothing,
+            // which an exporter never means: the normalized reading is used then too.
+            L.type     = LocalLight::Point;
+            L.radius   = 0.0f;
+            L.area     = 0.0f;
+            L.radiance = emission * 0.25f;
+            if (!normalize)
+                info.lightWarn += path + ": zero-radius SphereLight without normalize - intensity read as if normalized\n";
+            if (L.power() > 0.0f) info.local.push_back(L);
+            return;
+        }
+    }
+    L.area     = std::max(L.area, 1e-10f);
+    L.radiance = normalize ? emission / L.area : emission;
+    if (L.power() > 0.0f) info.local.push_back(L);
 }
 
 void walkXformNodes(const ty::XformNode& xn, StageInfo& info) {
@@ -594,6 +726,13 @@ void walkXformNodes(const ty::XformNode& xn, StageInfo& info) {
                 if (!dl->color.authored()) {
                     if (getRawProp(dl->props, "inputs:color", c)) d.color = glm::vec3(c[0], c[1], c[2]);
                 }
+                bool  useKelvin = false;
+                float kelvin    = 6500.0f;
+                getFallback(dl->enableColorTemperature, useKelvin);
+                getFallback(dl->colorTemperature, kelvin);
+                if (!dl->enableColorTemperature.authored()) getRawProp(dl->props, "inputs:enableColorTemperature", useKelvin);
+                if (!dl->colorTemperature.authored()) getRawProp(dl->props, "inputs:colorTemperature", kelvin);
+                if (useKelvin) d.color *= blackbodyRgb(kelvin);
             }
         } else if (const auto* gc = xn.prim->as<tu::GeomCamera>()) {
             CameraInfo c;
@@ -623,17 +762,24 @@ void walkXformNodes(const ty::XformNode& xn, StageInfo& info) {
             if (!sl->intensity.authored()) getRawProp(sl->props, "inputs:intensity", L.intensity);
             if (!sl->exposure.authored()) getRawProp(sl->props, "inputs:exposure", L.exposure);
             if (!sl->angle.authored()) getRawProp(sl->props, "inputs:angle", L.angleDeg);
-            tu::value::color3f c{};
-            c[0] = c[1] = c[2] = 1.0f;
-            getFallback(sl->color, c);
-            if (!sl->color.authored()) getRawProp(sl->props, "inputs:color", c);
-            L.color = glm::vec3(c[0], c[1], c[2]);
+            // color * blackbody (colorTemperature) * intensity * 2^exposure, as irradiance.
+            L.color     = lightEmission(*sl);
+            L.intensity = 1.0f;
+            L.exposure  = 0.0f;
             // Distant lights emit along their local -Z; store the direction towards the light.
             L.direction = glm::normalize(glm::mat3(world) * glm::vec3(0, 0, 1));
             if (std::getenv("GPT_USD_DEBUG"))
                 std::printf("  [usd] DistantLight %s dir(stage)=(%.3f %.3f %.3f) E=%.3f angle=%.2f\n", path.c_str(),
                             L.direction.x, L.direction.y, L.direction.z, L.intensity * std::exp2(L.exposure), L.angleDeg);
             info.distant.push_back(L);
+        } else if (const auto* rl = xn.prim->as<tu::RectLight>()) {
+            addLocalLight(*rl, LocalLight::Rect, path, world, info);
+        } else if (const auto* sp = xn.prim->as<tu::SphereLight>()) {
+            addLocalLight(*sp, LocalLight::Sphere, path, world, info);
+        } else if (const auto* dk = xn.prim->as<tu::DiskLight>()) {
+            addLocalLight(*dk, LocalLight::Disk, path, world, info);
+        } else if (xn.prim->as<tu::CylinderLight>()) {
+            info.lightWarn += "CylinderLight " + path + " is not supported (skipped)\n";
         } else if (const auto* pi = xn.prim->as<tu::PointInstancer>()) {
             PointInstancerInfo P;
             P.path  = path;
@@ -806,7 +952,9 @@ public:
         // Remap to the channel layout stored on the GPU.
         if (srcCh == 1) ch = (ch < 0 ? -1 : 0);
         else if (srcCh == 2 && ch >= 0) ch = (ch == 3 ? 1 : 0);
-        if (srgb && srcCh <= 2 && ch >= 0) ch = (ch == 1 || ch == 3) ? 3 : 0;  // grey(+alpha) expanded to RGBA
+        // Grey(+alpha) expanded to RGBA (8/16-bit colour textures; HDR sources stay linear and unexpanded).
+        const bool expanded = scene_.images[size_t(img)]->gpuChannels == 4 && srcCh <= 2;
+        if (expanded && ch >= 0) ch = (ch == 1 || ch == 3) ? 3 : 0;
         s.channel = ch;
 
         s.scale = glm::vec4(t.scale[0], t.scale[1], t.scale[2], t.scale[3]);
@@ -1568,6 +1716,20 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
         L.direction = glm::normalize(C3 * L.direction);
         scene.distantLights.push_back(L);
     }
+    // Brightest first: the rasterizer's shadowed sun and the sky-alignment check use front().
+    std::stable_sort(scene.distantLights.begin(), scene.distantLights.end(), [](const DistantLight& a, const DistantLight& b) {
+        auto y = [](const glm::vec3& c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; };
+        return y(a.irradiance()) > y(b.irradiance());
+    });
+    for (LocalLight L : info.local) {
+        L.center = glm::vec3(C * glm::vec4(L.center, 1.0f));
+        L.axisU  = glm::normalize(C3 * L.axisU);
+        L.axisV  = glm::normalize(C3 * L.axisV);
+        L.normal   = glm::normalize(C3 * L.normal);
+        L.spotAxis = glm::normalize(C3 * L.spotAxis);
+        scene.localLights.push_back(L);
+    }
+    warn += info.lightWarn;
     std::string envFile = opt.envOverride;
     if (info.dome.found) {
         const glm::mat3 R = C3 * glm::mat3(info.dome.world);
@@ -1643,6 +1805,17 @@ bool loadUsdScene(const std::string& path, const UsdLoadOptions& opt, Scene& sce
                     scene.env.image ? scene.env.image->height : 0, info.dome.found ? "" : "  [no UsdLuxDomeLight]");
         std::printf("  distant lights: %zu, cameras: %zu%s\n", scene.distantLights.size(), scene.cameras.size(),
                     scene.camera.valid ? "" : " (camera placed automatically)");
+        if (!scene.localLights.empty()) {
+            size_t n[4] = {0, 0, 0, 0}, spots = 0;
+            float  flux = 0.0f;
+            for (const LocalLight& L : scene.localLights) {
+                ++n[L.type];
+                flux += L.power();
+                spots += L.spot ? 1 : 0;
+            }
+            std::printf("  local lights: %zu rect, %zu disk, %zu sphere, %zu point; %zu spot cones (total flux %.1f)\n",
+                        n[LocalLight::Rect], n[LocalLight::Disk], n[LocalLight::Sphere], n[LocalLight::Point], spots, flux);
+        }
         // Where the sun is in the sky texture (its disc, or else a soft painted-in glow) vs. the
         // distant light that casts the shadows.  In the stage's own frame: elevation above the
         // ground plane, azimuth in it from +X towards +Y (Z-up) or -Z (Y-up).

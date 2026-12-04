@@ -163,3 +163,51 @@ gpt_patch_tinyusdz(tydra/render-data.cc "GPT_PROGRESS_TYDRA" "progress: Tydra pr
     [=[(bool MeshVisitor[(]const tinyusdz::Path &abs_path, const tinyusdz::Prim &prim,[^{]*std::string [*]err[)] [{])]=]
     [=[\1
   GPT_TINYUSDZ_PROGRESS(2, abs_path.full_path_name().c_str(), 0, 0); /* GPT_PROGRESS_TYDRA */]=])
+
+# 5. usdc-reader.cc: the USDC (crate) reader never reconstructs RectLight prims - its
+#    type-name dispatch lists SphereLight, DiskLight, CylinderLight, DistantLight and
+#    DomeLight but not RectLight, so they were dropped with "unsupported prim type"
+#    (prim-reconstruct.cc has the RectLight reader; the USDA reader uses it).
+gpt_patch_tinyusdz(usdc-reader.cc "GPT_RECTLIGHT_USDC" "RectLight prims in USDC files"
+    REPLACE
+    [=[RECONSTRUCT_PRIM_DECL(DiskLight);]=]
+    [=[RECONSTRUCT_PRIM_DECL(DiskLight);
+RECONSTRUCT_PRIM_DECL(RectLight); /* GPT_RECTLIGHT_USDC */]=])
+gpt_patch_tinyusdz(usdc-reader.cc "GPT_RECTLIGHT_DISPATCH" "RectLight prims in USDC files (dispatch)"
+    REPLACE
+    [=[  RECONSTRUCT_PRIM(SphereLight, typeName, prim_name, spec)]=]
+    [=[  RECONSTRUCT_PRIM(SphereLight, typeName, prim_name, spec)
+  RECONSTRUCT_PRIM(RectLight, typeName, prim_name, spec) /* GPT_RECTLIGHT_DISPATCH */]=])
+
+# 6. tydra/render-data.cc: a UsdPreviewSurface input that has BOTH a value and a connection
+#    (Blender writes e.g. `float inputs:opacity = 1` plus `inputs:opacity.connect =
+#    <.../Image_Texture.outputs:a>`) was read as the plain value: the attribute's
+#    is_connection() is "has connections and no value".  In USD the connection wins (the
+#    value is only the fallback), so a leaf card's alpha texture was dropped and the card
+#    rendered opaque.  Prefer the connection for shader inputs; when it doesn't lead to a
+#    UsdUVTexture (e.g. a primvar reader) use the value - the authored one as before, or
+#    the schema fallback for a connection-only input (that used to fail the material).
+gpt_patch_tinyusdz(tydra/render-data.cc "GPT_CONNTEX_LOOKUP" "shader input connection wins over its value (texture lookup)"
+    REPLACE
+    [=[  if (!src.is_connection()) {]=]
+    [=[  if (!src.has_connections()) { /* GPT_CONNTEX_LOOKUP */]=])
+gpt_patch_tinyusdz(tydra/render-data.cc "GPT_CONNTEX_PARAM" "shader input connection wins over its value"
+    REPLACE
+    [=[  } else if (param.is_connection()) {]=]
+    [=[  } else if (param.has_connections()) { /* GPT_CONNTEX_PARAM */]=])
+gpt_patch_tinyusdz(tydra/render-data.cc "GPT_CONNTEX_FALLBACK" "shader input value as fallback for a non-texture connection"
+    REPLACE
+    [=[        GetConnectedUVTexture(env.stage, param, &texPath, &ptex, &pshader);
+
+    if (!result) {]=]
+    [=[        GetConnectedUVTexture(env.stage, param, &texPath, &ptex, &pshader);
+
+    if (!result) { /* GPT_CONNTEX_FALLBACK */
+      // Not a UsdUVTexture: use the attribute's value (authored, else the schema fallback).
+      T val;
+      if (param.get_value().get(env.timecode, &val)) {
+        dst_param.set_value(val);
+        return true;
+      }
+    }
+    if (!result) {]=])

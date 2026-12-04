@@ -106,15 +106,37 @@ struct GpuEnvironment {
     int32_t  visibleToCamera;
 };
 
+constexpr int kMaxDistantLights = 8;
+
 struct GpuDistantLight {
     float3  direction;     // unit vector pointing TOWARDS the light
     float   cosThetaMax;   // cone half-angle cosine (1 = delta light)
     float3  radiance;      // radiance inside the cone (or irradiance when delta)
     int32_t enabled;
     float3  tangent;       // orthonormal basis for cone sampling
-    float   pad0;
+    float   selectPdf;     // probability of picking this one among the distant lights
     float3  bitangent;
     float   pad1;
+};
+
+// UsdLux RectLight / DiskLight / SphereLight.  Analytic (not in the BVH): NEE samples them
+// and every radiance ray is tested against them, so they light the scene without casting
+// shadows or blocking other light - as USD lights don't.  Rect and disk lights emit from
+// one side (along 'normal' = the light's local -Z); spheres in all directions.  A point light
+// (zero-radius sphere) is a delta light: NEE only, 'radiance' holds its radiant intensity.
+// UsdLuxShapingAPI cone (spot): emission along -ray within spotCos of spotAxis (local -Z),
+// smoothstep over spotSmooth as Cycles does; spotCos <= -1 means no cone.
+enum GpuLocalLightType : int32_t { LOCAL_LIGHT_RECT = 0, LOCAL_LIGHT_DISK = 1, LOCAL_LIGHT_SPHERE = 2, LOCAL_LIGHT_POINT = 3 };
+
+struct GpuLocalLight {
+    float3  center;   int32_t type;
+    float3  axisU;    float   halfU;      // rect: unit local X and half width; disk: radius in halfU
+    float3  axisV;    float   halfV;      // rect: unit local Y and half height
+    float3  normal;   float   radius;     // emission side (rect / disk); sphere radius
+    float3  radiance; float   area;       // emitted radiance (point: radiant intensity); surface area
+    float3  spotAxis; float   selectPdf;  // cone axis; probability of picking this one among the local lights
+    float   spotCos;  float   spotSmooth; // cone half-angle cosine; (1 - spotCos) * softness
+    float   pad0, pad1;
 };
 
 struct LaunchParams {
@@ -138,6 +160,8 @@ struct LaunchParams {
     float3 camU;     float pad2;
     float3 camV;     float pad3;
     float3 camW;     float pad4;
+    float3 camForward;              // unit view direction
+    float  camNear;                 // near clipping plane: camera rays start there (as in the rasterizer)
 
     // ---- Scene -------------------------------------------------------------
     OptixTraversableHandle     tlas;
@@ -153,8 +177,12 @@ struct LaunchParams {
     float              pSelectEnv;      // light-type selection probabilities (sum to 1)
     float              pSelectDistant;
     float              pSelectTri;
+    float              pSelectLocal;
+    const GpuLocalLight* localLights;
+    uint32_t           numLocalLights;
+    uint32_t           numDistant;
     GpuEnvironment     env;
-    GpuDistantLight    distant;
+    GpuDistantLight    distant[kMaxDistantLights];
 };
 
 }  // namespace gpt

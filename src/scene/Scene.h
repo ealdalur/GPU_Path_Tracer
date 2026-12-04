@@ -107,6 +107,8 @@ public:
     int                 gpuChannels    = 0;   // 1, 2 or 4
     int                 bitsPerChannel = 8;   // 8, 16 or 32 (float)
     bool                srgb           = false;
+    bool                floatData      = false;  // half-float texels (HDR source, e.g. an EXR emission map)
+    float               previewScale   = 1.0f;   // HDR: preview stores value / previewScale (multiply back)
     cudaArray_t         array          = nullptr;
     cudaTextureObject_t tex            = 0;
     size_t              gpuBytes       = 0;
@@ -166,6 +168,28 @@ struct DistantLight {
     glm::vec3 irradiance() const { return color * intensity * std::exp2(exposure); }
 };
 
+// UsdLux RectLight / DiskLight / SphereLight in world space (Y-up).  'radiance' already
+// includes color, intensity, 2^exposure, colorTemperature and normalize (/ area).  A Point
+// (zero-radius / treatAsPoint sphere) holds its radiant intensity (W/sr) in 'radiance'.
+struct LocalLight {
+    enum Type { Rect = 0, Disk = 1, Sphere = 2, Point = 3 } type = Rect;
+    std::string name;
+    glm::vec3 center{0.0f};
+    glm::vec3 axisU{1, 0, 0}, axisV{0, 1, 0};  // unit local X / Y (rect, disk)
+    glm::vec3 normal{0, 0, -1};                // emitting side: local -Z (rect, disk)
+    float     halfU = 0.5f, halfV = 0.5f;      // rect half extents; disk radius in halfU
+    float     radius = 0.5f;                   // sphere
+    float     area = 1.0f;
+    glm::vec3 radiance{1.0f};
+    // UsdLuxShapingAPI cone: emission within coneAngleDeg of spotAxis (local -Z), softened
+    // over the outer 'softness' fraction of the cone's cosine range (Blender's spot blend).
+    bool      spot = false;
+    glm::vec3 spotAxis{0, 0, -1};
+    float     coneAngleDeg = 90.0f;
+    float     coneSoftness = 0.0f;
+    float power() const;                       // emitted flux (luminance-weighted), for light selection
+};
+
 struct SceneCamera {
     bool      valid = false;
     std::string name;               // prim name (the parent Xform's name for Blender exports)
@@ -205,6 +229,7 @@ struct Scene {
     std::vector<std::unique_ptr<GpuImage>> images;
     EnvironmentLight                       env;
     std::vector<DistantLight>              distantLights;
+    std::vector<LocalLight>                localLights;
     SceneCamera                            camera;   // the default camera (first in the stage)
     std::vector<SceneCamera>               cameras;  // all USD cameras, stage order
     glm::vec3                              bmin{0.0f}, bmax{0.0f};

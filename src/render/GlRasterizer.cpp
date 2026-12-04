@@ -110,6 +110,12 @@ uniform int   uShadows;
 uniform float uExposure;
 uniform int   uToneMapper;
 uniform float uShadowTexel;
+// Local lights (rect / disk / sphere) and extra distant lights, unshadowed.
+uniform int   uNumPt;
+uniform vec4  uPtPos[8];   // position (w = 1: one-sided rect / disk, 2: distant - xyz is the direction)
+uniform vec4  uPtDir[8];   // emission normal (one-sided), w = minimum distance^2 (light size)
+uniform vec3  uPtI[8];     // radiance * area (radiant intensity along the normal); irradiance for distant
+uniform vec2  uPtSpot[8];  // spot cone around uPtDir.xyz: cos(angle) (<= -1: none), smoothstep width
 
 const float PI = 3.14159265359;
 
@@ -146,6 +152,25 @@ float shadowPcf(vec3 N, vec3 L) {
 }
 
 %TONEMAP%
+// GGX specular + Lambert diffuse (the sun and the local lights).
+vec3 brdf(vec3 N, vec3 V, vec3 L, vec3 base, float rough, float metal) {
+    vec3  H   = normalize(L + V);
+    float NdL = max(dot(N, L), 0.0);
+    float NdV = max(dot(N, V), 1e-3);
+    float NdH = max(dot(N, H), 0.0);
+    float VdH = max(dot(V, H), 0.0);
+    float a2  = rough * rough * rough * rough;
+    float d   = NdH * NdH * (a2 - 1.0) + 1.0;
+    float D   = a2 / (PI * d * d);
+    float k   = (rough + 1.0) * (rough + 1.0) / 8.0;
+    float G   = (NdL / (NdL * (1.0 - k) + k)) * (NdV / (NdV * (1.0 - k) + k));
+    vec3  F0  = mix(vec3(0.04), base, metal);
+    vec3  F   = F0 + (1.0 - F0) * pow(1.0 - VdH, 5.0);
+    vec3  spec = D * G * F / max(4.0 * NdL * NdV, 1e-4);
+    vec3  diff = (1.0 - metal) * (1.0 - F) * base / PI;
+    return diff + spec;
+}
+
 void main() {
     vec3 base = uBaseColor;
     float alpha = uOpacity;
@@ -167,22 +192,31 @@ void main() {
     }
 
     vec3  L   = normalize(uSunDir);
-    vec3  H   = normalize(L + V);
     float NdL = max(dot(N, L), 0.0);
-    float NdV = max(dot(N, V), 1e-3);
-    float NdH = max(dot(N, H), 0.0);
-    float VdH = max(dot(V, H), 0.0);
-    float a2  = rough * rough * rough * rough;
-    float d   = NdH * NdH * (a2 - 1.0) + 1.0;
-    float D   = a2 / (PI * d * d);
-    float k   = (rough + 1.0) * (rough + 1.0) / 8.0;
-    float G   = (NdL / (NdL * (1.0 - k) + k)) * (NdV / (NdV * (1.0 - k) + k));
     vec3  F0  = mix(vec3(0.04), base, metal);
-    vec3  F   = F0 + (1.0 - F0) * pow(1.0 - VdH, 5.0);
-    vec3  spec = D * G * F / max(4.0 * NdL * NdV, 1e-4);
-    vec3  diff = (1.0 - metal) * (1.0 - F) * base / PI;
     float sh  = NdL > 0.0 ? shadowPcf(N, L) : 0.0;
-    vec3  direct = (diff + spec) * uSunIrradiance * NdL * sh;
+    vec3  direct = NdL > 0.0 ? brdf(N, V, L, base, rough, metal) * uSunIrradiance * NdL * sh : vec3(0.0);
+    for (int i = 0; i < uNumPt; ++i) {
+        vec3  l;
+        vec3  E;
+        if (uPtPos[i].w > 1.5) {
+            l = uPtPos[i].xyz;
+            E = uPtI[i];
+        } else {
+            vec3  Lv = uPtPos[i].xyz - vWorldPos;
+            float r2 = max(dot(Lv, Lv), 1e-12);
+            l = Lv * inversesqrt(r2);
+            float emitCos = uPtPos[i].w > 0.5 ? max(dot(-l, uPtDir[i].xyz), 0.0) : 1.0;
+            if (uPtSpot[i].x > -1.0) {
+                float c = dot(-l, uPtDir[i].xyz);
+                emitCos *= uPtSpot[i].y > 0.0 ? smoothstep(0.0, 1.0, (c - uPtSpot[i].x) / uPtSpot[i].y)
+                                              : step(uPtSpot[i].x, c);
+            }
+            E = uPtI[i] * (emitCos / max(r2, uPtDir[i].w));
+        }
+        float nl = dot(N, l);
+        if (nl > 0.0) direct += brdf(N, V, l, base, rough, metal) * E * nl;
+    }
 
     vec3 hemi    = mix(uGroundColor, uSkyColor, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
     vec3 ambient = base * (1.0 - metal) * hemi + F0 * mix(uGroundColor, uSkyColor, clamp(reflect(-V, N).y * 0.5 + 0.5, 0.0, 1.0)) * (1.0 - rough * 0.7);
@@ -544,6 +578,39 @@ void GlRasterizer::updateLighting(const Scene& scene, const RenderSettings& s) {
         }
     }
 
+    // Preview lights besides the shadowed sun: the brightest local lights and the other
+    // distant lights (8 at most, no shadows).  A rect / disk is a one-sided point emitter
+    // of intensity L * A * cos; a sphere one of L * pi r^2; a point light stores I itself.
+    ptPos_.clear();
+    ptDir_.clear();
+    ptI_.clear();
+    ptSpot_.clear();
+    std::vector<const LocalLight*> byPower;
+    for (const LocalLight& L : scene.localLights) byPower.push_back(&L);
+    std::sort(byPower.begin(), byPower.end(), [](const LocalLight* a, const LocalLight* b) { return a->power() > b->power(); });
+    for (size_t i = 1; i < scene.distantLights.size() && ptPos_.size() < 8; ++i) {
+        ptPos_.push_back(glm::vec4(glm::normalize(scene.distantLights[i].direction), 2.0f));
+        ptDir_.push_back(glm::vec4(0.0f));
+        ptI_.push_back(scene.distantLights[i].irradiance() * s.rasterSunScale);
+        ptSpot_.push_back(glm::vec2(-2.0f, 0.0f));
+    }
+    for (const LocalLight* L : byPower) {
+        if (ptPos_.size() >= 8) break;
+        const bool point  = L->type == LocalLight::Point;
+        const bool sphere = L->type == LocalLight::Sphere || point;
+        const float projArea = point ? 1.0f : sphere ? glm::pi<float>() * L->radius * L->radius : L->area;
+        const float minD2    = point ? 1e-4f : sphere ? L->radius * L->radius : 0.25f * L->area;
+        ptPos_.push_back(glm::vec4(L->center, sphere ? 0.0f : 1.0f));
+        ptDir_.push_back(glm::vec4(L->normal, minD2));
+        ptI_.push_back(L->radiance * projArea);
+        glm::vec2 spot(-2.0f, 0.0f);
+        if (L->spot) {
+            spot.x = std::cos(glm::radians(std::clamp(L->coneAngleDeg, 0.0f, 180.0f)));
+            spot.y = (1.0f - spot.x) * L->coneSoftness;
+        }
+        ptSpot_.push_back(spot);
+    }
+
     if (sunDir_.y < 0.02f) sunIrradiance_ *= std::max(0.0f, sunDir_.y + 0.02f) * 50.0f;  // sun below horizon
     sunIrradiance_ *= s.rasterSunScale;
     // Hemisphere ambient.  Architectural interiors are filled mostly by inter-reflected
@@ -579,7 +646,9 @@ void GlRasterizer::bindMaterial(const Scene& scene, const Material& m, GLuint p,
         glBindTextureUnit(GLuint(i), t ? t : (i == 1 ? flatNormalTex_ : whiteTex_));
         row0[i * 3 + 0] = s.uvRow0.x; row0[i * 3 + 1] = s.uvRow0.y; row0[i * 3 + 2] = s.uvRow0.z;
         row1[i * 3 + 0] = s.uvRow1.x; row1[i * 3 + 1] = s.uvRow1.y; row1[i * 3 + 2] = s.uvRow1.z;
-        for (int k = 0; k < 4; ++k) { scl[i * 4 + k] = s.scale[k]; bia[i * 4 + k] = s.bias[k]; }
+        // HDR textures: the 8-bit preview holds value / previewScale.
+        const float ps = t ? scene.images[size_t(s.image)]->previewScale : 1.0f;
+        for (int k = 0; k < 4; ++k) { scl[i * 4 + k] = s.scale[k] * ps; bia[i * 4 + k] = s.bias[k]; }
     }
     const MaterialUniforms& u = uniformsFor(p);
     glUniform1iv(u.hasTex, 6, has);
@@ -704,6 +773,13 @@ void GlRasterizer::renderScene(const Scene& scene, const Camera& cam, const Rend
     glUniform1f(loc(progScene_, "uExposure"), std::exp2(s.exposureEV));
     glUniform1i(loc(progScene_, "uToneMapper"), int(s.toneMapper));
     glUniform1f(loc(progScene_, "uShadowTexel"), 1.0f / float(shadowSize_));
+    glUniform1i(loc(progScene_, "uNumPt"), int(ptPos_.size()));
+    if (!ptPos_.empty()) {
+        glUniform4fv(loc(progScene_, "uPtPos"), GLsizei(ptPos_.size()), glm::value_ptr(ptPos_[0]));
+        glUniform4fv(loc(progScene_, "uPtDir"), GLsizei(ptDir_.size()), glm::value_ptr(ptDir_[0]));
+        glUniform3fv(loc(progScene_, "uPtI"), GLsizei(ptI_.size()), glm::value_ptr(ptI_[0]));
+        glUniform2fv(loc(progScene_, "uPtSpot"), GLsizei(ptSpot_.size()), glm::value_ptr(ptSpot_[0]));
+    }
     glBindTextureUnit(6, shadowTex_);
 
     drawInstances(scene, progScene_, false, false, viewProj);

@@ -265,13 +265,119 @@ GPT_INLINE float triLightPdfSolidAngle(const GpuTriLight& L, float dist2, float 
 
 // A distant light with a non-zero angle is a disc in the sky that rays can hit: Le is its
 // radiance along dir and pdf its NEE solid-angle pdf (for MIS).  Delta lights are never hit.
-GPT_INLINE bool distantDiscHit(float3 dir, float3& Le, float& pdf) {
-    const GpuDistantLight& d = params.distant;
+GPT_INLINE bool distantDiscHit(const GpuDistantLight& d, float3 dir, float3& Le, float& pdf) {
     if (!d.enabled || params.pSelectDistant <= 0.0f || d.cosThetaMax >= 0.999999f) return false;
     if (dot(dir, d.direction) < d.cosThetaMax) return false;
     Le  = d.radiance;
-    pdf = params.pSelectDistant / (kTwoPi * (1.0f - d.cosThetaMax));
+    pdf = params.pSelectDistant * d.selectPdf / (kTwoPi * (1.0f - d.cosThetaMax));
     return true;
+}
+
+// Picks an index from per-item selection probabilities (linear scan: the lists are short).
+template <typename T>
+GPT_INLINE int pickBySelectPdf(const T* items, int n, float u) {
+    float c = 0.0f;
+    for (int i = 0; i < n - 1; ++i) {
+        c += items[i].selectPdf;
+        if (u < c) return i;
+    }
+    return n - 1;
+}
+
+// ---- Local (rect / disk / sphere / point) lights --------------------------------
+// UsdLuxShapingAPI cone, as Cycles' spot light: smoothstep over the outer spotSmooth of the
+// cosine range.  emitDir: unit direction the light emits in (-ray towards the light).
+GPT_INLINE float spotMask(const GpuLocalLight& L, float3 emitDir) {
+    if (L.spotCos <= -1.0f) return 1.0f;
+    const float c = dot(emitDir, L.spotAxis);
+    if (L.spotSmooth <= 0.0f) return c > L.spotCos ? 1.0f : 0.0f;
+    const float t = fminf(fmaxf((c - L.spotCos) / L.spotSmooth, 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Solid angle of a sphere light seen from P, as 1 - cos(theta_max) (stable for tiny cones).
+GPT_INLINE float sphereOneMinusCos(const GpuLocalLight& L, float3 P, float& d2) {
+    const float3 toC = L.center - P;
+    d2 = dot(toC, toC);
+    const float sin2 = fminf((L.radius * L.radius) / fmaxf(d2, 1e-20f), 1.0f);
+    return sin2 / (1.0f + safeSqrt(1.0f - sin2));
+}
+
+// Solid-angle pdf (without selection) of reaching point X on L from P along dir.
+GPT_INLINE float localLightPdf(const GpuLocalLight& L, float3 P, float3 X, float3 dir) {
+    if (L.type == LOCAL_LIGHT_SPHERE) {
+        float d2;
+        const float omc = sphereOneMinusCos(L, P, d2);
+        return omc > 0.0f ? 1.0f / (kTwoPi * omc) : 0.0f;
+    }
+    const float  cosL = -dot(dir, L.normal);
+    const float3 d    = X - P;
+    return cosL > 1e-6f ? dot(d, d) / (cosL * L.area) : 0.0f;
+}
+
+GPT_INLINE bool sampleLocalLight(const GpuLocalLight& L, float3 P, float2 u, float3& wi, float& dist, float& pdf) {
+    if (L.type == LOCAL_LIGHT_POINT) {  // delta: the one direction, pdf 1
+        const float3 d  = L.center - P;
+        const float  d2 = dot(d, d);
+        if (d2 <= 1e-12f) return false;
+        dist = sqrtf(d2);
+        wi   = d / dist;
+        pdf  = 1.0f;
+        return true;
+    }
+    if (L.type == LOCAL_LIGHT_SPHERE) {
+        // Uniform sampling of the cone of directions the sphere covers.
+        float d2;
+        const float r2  = L.radius * L.radius;
+        const float omc = sphereOneMinusCos(L, P, d2);
+        if (d2 <= r2 * 1.0001f || omc <= 0.0f) return false;  // at or inside the light
+        const float3 w    = (L.center - P) * rsqrtf(d2);
+        const float  cosT = 1.0f - u.x * omc;
+        const float  sinT = safeSqrt(1.0f - cosT * cosT);
+        const float  phi  = kTwoPi * u.y;
+        const Frame  f    = Frame::fromNormal(w);
+        wi = normalize(f.toWorld(make_float3(sinT * cosf(phi), sinT * sinf(phi), cosT)));
+        const float b = dot(wi, L.center - P);
+        dist = b - safeSqrt(b * b - (d2 - r2));
+        pdf  = 1.0f / (kTwoPi * omc);
+        return dist > 0.0f;
+    }
+    float3 X;
+    if (L.type == LOCAL_LIGHT_RECT) {
+        X = L.center + L.axisU * ((2.0f * u.x - 1.0f) * L.halfU) + L.axisV * ((2.0f * u.y - 1.0f) * L.halfV);
+    } else {
+        const float r = L.halfU * sqrtf(u.x), phi = kTwoPi * u.y;
+        X = L.center + L.axisU * (r * cosf(phi)) + L.axisV * (r * sinf(phi));
+    }
+    const float3 d  = X - P;
+    const float  d2 = dot(d, d);
+    if (d2 <= 1e-12f) return false;
+    dist = sqrtf(d2);
+    wi   = d / dist;
+    pdf  = localLightPdf(L, P, X, wi);
+    return pdf > 0.0f;
+}
+
+// Ray (o, d) against a local light in (tMin, tMax): the front (emitting) side of a rect or
+// disk, the outside of a sphere.
+GPT_INLINE bool localLightHit(const GpuLocalLight& L, float3 o, float3 d, float tMin, float tMax, float& t) {
+    if (L.type == LOCAL_LIGHT_POINT) return false;  // a point is never hit
+    if (L.type == LOCAL_LIGHT_SPHERE) {
+        const float3 oc   = o - L.center;
+        const float  b    = dot(oc, d);
+        const float  c    = dot(oc, oc) - L.radius * L.radius;
+        const float  disc = b * b - c;
+        if (c <= 0.0f || disc < 0.0f) return false;
+        t = -b - sqrtf(disc);
+        return t > tMin && t < tMax;
+    }
+    const float denom = dot(d, L.normal);
+    if (denom >= -1e-8f) return false;  // back side or edge-on: rect / disk lights are one-sided
+    t = dot(L.center - o, L.normal) / denom;
+    if (!(t > tMin && t < tMax)) return false;
+    const float3 q = o + d * t - L.center;
+    if (L.type == LOCAL_LIGHT_RECT) return fabsf(dot(q, L.axisU)) <= L.halfU && fabsf(dot(q, L.axisV)) <= L.halfV;
+    return dot(q, q) <= L.halfU * L.halfU;
 }
 
 GPT_INLINE bool sampleLight(float3 P, Pcg32& rng, LightSample& ls) {
@@ -289,22 +395,38 @@ GPT_INLINE bool sampleLight(float3 P, Pcg32& rng, LightSample& ls) {
     }
 
     if (uSel < params.pSelectEnv + params.pSelectDistant) {
-        const GpuDistantLight& d = params.distant;
+        const float uPick = (uSel - params.pSelectEnv) / params.pSelectDistant;
+        const GpuDistantLight& d = params.distant[pickBySelectPdf(params.distant, int(params.numDistant), uPick)];
+        const float pSel = params.pSelectDistant * d.selectPdf;
         ls.dist  = kInfinity;
         ls.noMis = d.cosThetaMax >= 0.999999f;  // a delta light is never hit by BSDF rays
         if (ls.noMis) {
             ls.wi  = d.direction;
             ls.Li  = d.radiance;  // irradiance for a delta light
-            ls.pdf = params.pSelectDistant;
+            ls.pdf = pSel;
         } else {
             const float cosT = 1.0f - u.x * (1.0f - d.cosThetaMax);
             const float sinT = safeSqrt(1.0f - cosT * cosT);
             const float phi  = kTwoPi * u.y;
             ls.wi  = normalize(d.tangent * (sinT * cosf(phi)) + d.bitangent * (sinT * sinf(phi)) + d.direction * cosT);
             ls.Li  = d.radiance;
-            ls.pdf = params.pSelectDistant / (kTwoPi * (1.0f - d.cosThetaMax));
+            ls.pdf = pSel / (kTwoPi * (1.0f - d.cosThetaMax));
         }
-        return true;
+        return d.enabled && ls.pdf > 0.0f;
+    }
+
+    if (uSel < params.pSelectEnv + params.pSelectDistant + params.pSelectLocal) {
+        const float uPick = (uSel - params.pSelectEnv - params.pSelectDistant) / params.pSelectLocal;
+        const GpuLocalLight& L = params.localLights[pickBySelectPdf(params.localLights, int(params.numLocalLights), uPick)];
+        float pdf;
+        if (!sampleLocalLight(L, P, u, ls.wi, ls.dist, pdf)) return false;
+        const float mask = spotMask(L, -ls.wi);
+        if (mask <= 0.0f) return false;  // outside the spot cone
+        ls.pdf   = params.pSelectLocal * L.selectPdf * pdf;
+        ls.noMis = L.type == LOCAL_LIGHT_POINT;  // a delta light is never hit by BSDF rays
+        // A point light's 'radiance' is its intensity: irradiance I / d^2 (like a delta distant light).
+        ls.Li    = L.radiance * (ls.noMis ? mask / (ls.dist * ls.dist) : mask);
+        return ls.pdf > 0.0f;
     }
 
     if (params.numTriLights == 0) return false;
@@ -342,9 +464,9 @@ struct RadianceHit {
     float    b1, b2;
 };
 
-GPT_INLINE RadianceHit traceRadiance(float3 o, float3 d) {
+GPT_INLINE RadianceHit traceRadiance(float3 o, float3 d, float tMin) {
     uint32_t p0 = 0, p1 = 0, p2 = kMissMarker, p3 = 0, p4 = 0;
-    optixTrace(params.tlas, o, d, 0.0f, kInfinity, 0.0f, OptixVisibilityMask(255), OPTIX_RAY_FLAG_NONE,
+    optixTrace(params.tlas, o, d, tMin, kInfinity, 0.0f, OptixVisibilityMask(255), OPTIX_RAY_FLAG_NONE,
                RAY_TYPE_RADIANCE, RAY_TYPE_COUNT, RAY_TYPE_RADIANCE, p0, p1, p2, p3, p4);
     RadianceHit h;
     h.hit  = p2 != kMissMarker;
@@ -412,13 +534,36 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
     //    already counted by that NEE and is skipped.
     bool   sheetsCovered = false;
     bool   lightsCovered = false;
+    // Still on the camera ray (or straight on through clear sheets): local lights are not
+    // seen directly by the camera, only in reflections / refractions and by their light.
+    bool   cameraSegment = true;
+    // The camera ray starts at the near plane, as the rasterizer clips (a camera behind a
+    // wall with its clip start past the wall looks into the room).  The direction is
+    // unchanged, so the field of view is too.
+    float  tMin = params.camNear > 0.0f ? params.camNear / fmaxf(dot(dir, params.camForward), 1e-3f) : 0.0f;
     // Glass interactions get their own budget: a wine glass alone needs 6-8 interfaces.
     constexpr int kMaxGlassEvents = 24;
     const int maxIterations = params.maxBounces + kMaxGlassEvents + 2;
 
     for (int iter = 0; iter < maxIterations; ++iter) {
-        const RadianceHit rh = traceRadiance(origin, dir);
+        const RadianceHit rh = traceRadiance(origin, dir, tMin);
         ++res.rays;
+
+        // Local lights in front of the surface (or the sky) along this segment.
+        if (params.numLocalLights > 0 && !lightsCovered && !cameraSegment) {
+            const float tEnd = rh.hit ? rh.t : kInfinity;
+            for (uint32_t li = 0; li < params.numLocalLights; ++li) {
+                const GpuLocalLight& L = params.localLights[li];
+                float t;
+                if (!localLightHit(L, origin, dir, tMin, tEnd, t)) continue;
+                float w = 1.0f;
+                if (!prevDelta)
+                    w = powerHeuristic(prevPdf, params.pSelectLocal * L.selectPdf *
+                                                    localLightPdf(L, prevPos, origin + dir * t, dir));
+                addContribution(res.radiance, beta * L.radiance * (spotMask(L, -dir) * w), scatters >= 2);
+            }
+        }
+        tMin = 0.0f;
 
         if (!rh.hit) {
             if (params.env.enabled && !lightsCovered && (scatters > 0 || params.env.visibleToCamera)) {
@@ -429,12 +574,14 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
                 if (!guideDone) res.albedo = guideTint * fminf3(Le, 1.0f);
             }
             // The sun disc (MIS against its NEE samples).  Seen by the camera when the dome is.
-            float3 Ls;
-            float  sunPdf;
-            if (!lightsCovered && (scatters > 0 || params.env.visibleToCamera || !params.env.enabled) &&
-                distantDiscHit(dir, Ls, sunPdf)) {
-                const float w = prevDelta ? 1.0f : powerHeuristic(prevPdf, sunPdf);
-                addContribution(res.radiance, beta * Ls * w, scatters >= 2);
+            if (!lightsCovered && (scatters > 0 || params.env.visibleToCamera || !params.env.enabled)) {
+                for (uint32_t di = 0; di < params.numDistant; ++di) {
+                    float3 Ls;
+                    float  sunPdf;
+                    if (!distantDiscHit(params.distant[di], dir, Ls, sunPdf)) continue;
+                    const float w = prevDelta ? 1.0f : powerHeuristic(prevPdf, sunPdf);
+                    addContribution(res.radiance, beta * Ls * w, scatters >= 2);
+                }
             }
             break;
         }
@@ -553,6 +700,7 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
             origin = offsetRay(sh.P, -Ng);
             // Null event: coverage of the segment carries on unchanged.
         } else if (bs.refracted) {
+            cameraSegment = false;
             // Solid transmission (smooth or rough): continue on the other side.  Lights
             // seen through refraction are never sampled by NEE, so no MIS weight applies.
             if (dot(wiW, Ng) >= 0.0f) break;  // shading-normal inconsistency guard
@@ -564,6 +712,7 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
             prevPdf   = 0.0f;
             prevPos   = sh.P;
         } else if (bs.transmitted) {
+            cameraSegment = false;
             // Rough thin transmission: a real (non-delta) scattering event on the far side.
             if (dot(wiW, Ng) >= 0.0f) break;
             beta *= bs.weight;
@@ -589,6 +738,7 @@ GPT_INLINE PathResult tracePath(float3 origin, float3 dir, Pcg32& rng) {
             }
         } else {
             if (dot(wiW, Ng) <= 0.0f) break;  // shading-normal light leak guard
+            cameraSegment = false;
             beta *= bs.weight;
             origin    = offsetRay(sh.P, Ng);
             dir       = wiW;

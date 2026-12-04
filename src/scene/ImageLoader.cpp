@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <type_traits>
+#include <vector>
 #include <new>
 
 namespace gpt {
@@ -95,13 +97,16 @@ void halveInPlace(T* p, int& W, int& H, int ch, bool srgbColor) {
             const T* d = p + (size_t(y1) * W + x1) * ch;
             T* o = p + (size_t(y) * W2 + x) * ch;
             for (int k = 0; k < ch; ++k) {
-                if constexpr (sizeof(T) == 1) {
+                if constexpr (std::is_floating_point_v<T>) {
+                    o[k] = 0.25f * (a[k] + b[k] + c[k] + d[k]);
+                    continue;
+                } else if constexpr (sizeof(T) == 1) {
                     if (srgbColor && k < 3) {
                         o[k] = linearToSrgb8(0.25f * (dec[a[k]] + dec[b[k]] + dec[c[k]] + dec[d[k]]));
                         continue;
                     }
                 }
-                o[k] = T((uint32_t(a[k]) + b[k] + c[k] + d[k] + 2u) / 4u);
+                if constexpr (!std::is_floating_point_v<T>) o[k] = T((uint32_t(a[k]) + b[k] + c[k] + d[k] + 2u) / 4u);
             }
         }
     }
@@ -109,14 +114,14 @@ void halveInPlace(T* p, int& W, int& H, int ch, bool srgbColor) {
     H = H2;
 }
 
-cudaChannelFormatDesc channelDesc(int channels, int bits) {
-    const cudaChannelFormatKind kind = bits == 32 ? cudaChannelFormatKindFloat : cudaChannelFormatKindUnsigned;
+cudaChannelFormatDesc channelDesc(int channels, int bits, bool isFloat) {
+    const cudaChannelFormatKind kind = (bits == 32 || isFloat) ? cudaChannelFormatKindFloat : cudaChannelFormatKindUnsigned;
     return cudaCreateChannelDesc(bits, channels >= 2 ? bits : 0, channels >= 4 ? bits : 0, channels >= 4 ? bits : 0, kind);
 }
 
 void uploadToArray(GpuImage& img, const void* pixels, bool envMap) {
     const size_t pixelBytes = size_t(img.gpuChannels) * (img.bitsPerChannel / 8);
-    const cudaChannelFormatDesc desc = channelDesc(img.gpuChannels, img.bitsPerChannel);
+    const cudaChannelFormatDesc desc = channelDesc(img.gpuChannels, img.bitsPerChannel, img.floatData);
     CUDA_CHECK(cudaMallocArray(&img.array, &desc, size_t(img.width), size_t(img.height)));
     CUDA_CHECK(cudaMemcpy2DToArray(img.array, 0, 0, pixels, size_t(img.width) * pixelBytes,
                                    size_t(img.width) * pixelBytes, size_t(img.height), cudaMemcpyHostToDevice));
@@ -129,7 +134,7 @@ void uploadToArray(GpuImage& img, const void* pixels, bool envMap) {
     td.addressMode[0]   = cudaAddressModeWrap;
     td.addressMode[1]   = envMap ? cudaAddressModeClamp : cudaAddressModeWrap;
     td.filterMode       = cudaFilterModeLinear;
-    td.readMode         = img.bitsPerChannel == 32 ? cudaReadModeElementType : cudaReadModeNormalizedFloat;
+    td.readMode         = (img.bitsPerChannel == 32 || img.floatData) ? cudaReadModeElementType : cudaReadModeNormalizedFloat;
     td.normalizedCoords = 1;
     td.sRGB             = (img.srgb && img.bitsPerChannel == 8) ? 1 : 0;
     CUDA_CHECK(cudaCreateTextureObject(&img.tex, &rd, &td, nullptr));
@@ -146,7 +151,7 @@ void buildPreview(GpuImage& img, const T* src, int previewMax) {
     img.previewHeight = ph;
     img.preview.resize(size_t(pw) * ph * 4);
     const int   nc    = img.gpuChannels;
-    const float scale = sizeof(T) == 1 ? 1.0f : 1.0f / 257.0f;
+    const float scale = std::is_floating_point_v<T> ? 255.0f / img.previewScale : (sizeof(T) == 1 ? 1.0f : 1.0f / 257.0f);
     for (int y = 0; y < ph; ++y) {
         for (int x = 0; x < pw; ++x) {
             float acc[4] = {0, 0, 0, 0};
@@ -184,9 +189,9 @@ template <typename T>
 void computeChannelStats(GpuImage& img, const T* p) {
     const int    nc = img.gpuChannels;
     const size_t n  = size_t(img.width) * size_t(img.height);
-    const double scale = 1.0 / double(std::numeric_limits<T>::max());
+    const double scale = std::is_floating_point_v<T> ? 1.0 : 1.0 / double(std::numeric_limits<T>::max());
     for (int c = 0; c < nc; ++c) {
-        T lo = std::numeric_limits<T>::max(), hi = 0;
+        T lo = std::numeric_limits<T>::max(), hi = std::numeric_limits<T>::lowest();
         double sum = 0.0;
         for (size_t i = 0; i < n; ++i) {
             const T v = p[i * nc + c];
@@ -221,6 +226,37 @@ void finalizeChannels(T* buf, size_t pixelCount, int srcCh, int dstCh, T one) {
             p[1] = p[2] = p[0];
         }
     }
+}
+
+// IEEE half from float, round to nearest even (F. Giesen's float_to_half_fast3_rtne).
+// Callers clamp to the finite half range first.
+uint16_t floatToHalf(float value) {
+    uint32_t f;
+    std::memcpy(&f, &value, 4);
+    const uint32_t sign = f & 0x80000000u;
+    f ^= sign;
+    uint16_t o;
+    if (f >= (127u + 16u) << 23) {
+        o = f > (255u << 23) ? 0x7e00 : 0x7c00;  // NaN / Inf
+    } else if (f < (113u << 23)) {  // subnormal half (or zero)
+        const uint32_t magicU = ((127u - 15u) + (23u - 10u) + 1u) << 23;
+        float magic, v;
+        std::memcpy(&magic, &magicU, 4);
+        std::memcpy(&v, &f, 4);
+        v += magic;
+        std::memcpy(&f, &v, 4);
+        o = uint16_t(f - magicU);
+    } else {
+        const uint32_t mantOdd = (f >> 13) & 1u;
+        f += (uint32_t(15 - 127) << 23) + 0xfffu;
+        f += mantOdd;
+        o = uint16_t(f >> 13);
+    }
+    return uint16_t(o | (sign >> 16));
+}
+
+bool isFloatFormat(const OIIO::TypeDesc& t) {
+    return t.basetype == OIIO::TypeDesc::HALF || t.basetype == OIIO::TypeDesc::FLOAT || t.basetype == OIIO::TypeDesc::DOUBLE;
 }
 
 }  // namespace
@@ -268,9 +304,56 @@ bool queryTextureInfo(const std::string& path, bool srgb, TextureInfo& info, std
     info.width  = spec.width;
     info.height = spec.height;
     const bool is8bit = spec.format.basetype == OIIO::TypeDesc::UINT8 || spec.format.basetype == OIIO::TypeDesc::INT8;
-    textureGpuLayout(std::clamp(spec.nchannels, 1, 4), is8bit, srgb, info.gpuChannels, info.bitsPerChannel);
+    textureGpuLayout(std::clamp(spec.nchannels, 1, 4), is8bit, srgb && !isFloatFormat(spec.format), info.gpuChannels,
+                     info.bitsPerChannel);
     in->close();
     return info.width > 0 && info.height > 0;
+}
+
+// Half / float source (e.g. an EXR emission or displacement map): kept as half-float on
+// the GPU so values above 1 survive (a [0, 1] integer texture would clip them).  Float
+// images are linear, as USD's 'auto' colour space treats them.  The GL preview stores
+// value / previewScale in 8 bits.
+static std::unique_ptr<GpuImage> loadHdrTexture(std::unique_ptr<OIIO::ImageInput> in, const std::string& path,
+                                                int maxDimension, int previewMaxSize, PinnedStaging& staging,
+                                                std::string& err) {
+    const OIIO::ImageSpec& spec = in->spec();
+    const int W = spec.width, H = spec.height;
+    const int srcCh = std::clamp(spec.nchannels, 1, 4);
+    int dstCh = 4, bits = 16;
+    textureGpuLayout(srcCh, false, false, dstCh, bits);
+    const size_t pixelCount = size_t(W) * size_t(H);
+    auto* p = static_cast<float*>(staging.get(pixelCount * dstCh * sizeof(float)));
+    if (!in->read_image(0, 0, 0, srcCh, OIIO::TypeDesc::FLOAT, p, OIIO::stride_t(dstCh * sizeof(float)))) {
+        err = "OpenImageIO: failed to read '" + path + "': " + in->geterror();
+        return nullptr;
+    }
+    in->close();
+    for (size_t i = 0; i < pixelCount * dstCh; ++i)
+        p[i] = std::isfinite(p[i]) ? std::clamp(p[i], -65504.0f, 65504.0f) : 0.0f;
+
+    auto img = std::make_unique<GpuImage>();
+    img->path           = path;
+    img->sourceWidth    = W;
+    img->sourceHeight   = H;
+    img->gpuChannels    = dstCh;
+    img->bitsPerChannel = bits;
+    img->srgb           = false;
+    img->floatData      = true;
+    finalizeChannels<float>(p, pixelCount, srcCh, dstCh, 1.0f);
+    int w = W, h = H;
+    while (maxDimension > 0 && std::max(w, h) > maxDimension && (w > 1 || h > 1)) halveInPlace(p, w, h, dstCh, false);
+    img->width  = w;
+    img->height = h;
+    float peak = 1.0f;
+    for (size_t i = 0; i < size_t(w) * h * dstCh; ++i) peak = std::max(peak, p[i]);
+    img->previewScale = peak;
+    buildPreview<float>(*img, p, previewMaxSize);
+    computeChannelStats<float>(*img, p);
+    std::vector<uint16_t> half(size_t(w) * h * dstCh);
+    for (size_t i = 0; i < half.size(); ++i) half[i] = floatToHalf(p[i]);
+    uploadToArray(*img, half.data(), false);
+    return img;
 }
 
 std::unique_ptr<GpuImage> loadTextureImage(const std::string& path, bool srgb, int maxDimension, int previewMaxSize,
@@ -290,6 +373,7 @@ std::unique_ptr<GpuImage> loadTextureImage(const std::string& path, bool srgb, i
     }
 
     const bool is8bit = spec.format.basetype == OIIO::TypeDesc::UINT8 || spec.format.basetype == OIIO::TypeDesc::INT8;
+    if (isFloatFormat(spec.format)) return loadHdrTexture(std::move(in), path, maxDimension, previewMaxSize, staging, err);
     int dstCh = 4, bits = 8;
     textureGpuLayout(srcCh, is8bit, srgb, dstCh, bits);
 

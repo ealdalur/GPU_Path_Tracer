@@ -406,7 +406,18 @@ void OptixRenderer::buildScene(const Scene& scene, LoadProgress* progress) {
                 L.uv1 = make_float2(m.uvs[b].x, m.uvs[b].y);
                 L.uv2 = make_float2(m.uvs[c].x, m.uvs[c].y);
             }
-            const float strength = mat.emissiveTex.valid() ? std::max(lum(mat.emissive), 0.5f) : lum(mat.emissive);
+            float strength = lum(mat.emissive);
+            if (mat.emissiveTex.valid()) {
+                const GpuImage& img = *scene.images[size_t(mat.emissiveTex.image)];
+                const int c = mat.emissiveTex.channel;
+                glm::vec3 mean;
+                for (int k = 0; k < 3; ++k) {
+                    const int ck = c >= 0 ? c : k;
+                    mean[k] = img.channelMean[ck] * mat.emissiveTex.scale[ck] + mat.emissiveTex.bias[ck];
+                }
+                strength = lum(mat.emissive * glm::max(mean, glm::vec3(0.0f)));
+                if (!(strength > 0.0f)) strength = 0.5f * lum(mat.emissive);
+            }
             power.push_back(area * std::max(strength, 0.0f));
             lights.push_back(L);
         }
@@ -601,31 +612,84 @@ void OptixRenderer::updateLighting(const Scene& scene, const RenderSettings& s) 
         e.visibleToCamera = s.envVisibleToCamera ? 1 : 0;
     }
 
-    GpuDistantLight& d = params_.distant;
-    d = {};
-    if (!scene.distantLights.empty()) {
-        const DistantLight& L = scene.distantLights.front();
+    // Distant lights (brightest first, up to kMaxDistantLights).  Within the type, each is
+    // picked half by irradiance, half uniformly, so a weak fill light still gets samples.
+    for (GpuDistantLight& d : params_.distant) d = {};
+    const size_t nDist = std::min(scene.distantLights.size(), size_t(kMaxDistantLights));
+    if (scene.distantLights.size() > nDist && !warnedDistant_) {
+        std::fprintf(stderr, "Warning: %zu distant lights, only the %d brightest are used\n", scene.distantLights.size(),
+                     kMaxDistantLights);
+        warnedDistant_ = true;
+    }
+    float distLum = 0.0f;
+    uint32_t numDist = 0;
+    for (size_t i = 0; i < nDist; ++i) {
+        const DistantLight& L = scene.distantLights[i];
+        const glm::vec3 E = L.irradiance();
+        if (lum(E) <= 0.0f) continue;
+        GpuDistantLight& d = params_.distant[numDist++];
         const glm::vec3 dir = glm::normalize(L.direction);
         const float half = glm::radians(std::clamp(L.angleDeg, 0.0f, 20.0f) * 0.5f);
         d.direction   = toF3(dir);
         d.cosThetaMax = std::cos(half);
-        const glm::vec3 E = L.irradiance();
         d.radiance = half > 1e-5f ? toF3(E / (2.0f * glm::pi<float>() * (1.0f - d.cosThetaMax))) : toF3(E);
         if (half <= 1e-5f) d.cosThetaMax = 1.0f;
         const glm::vec3 t = glm::normalize(std::abs(dir.y) < 0.99f ? glm::cross(dir, glm::vec3(0, 1, 0)) : glm::cross(dir, glm::vec3(1, 0, 0)));
         d.tangent   = toF3(t);
         d.bitangent = toF3(glm::cross(dir, t));
-        d.enabled   = lum(E) > 0.0f ? 1 : 0;
+        d.enabled   = 1;
+        d.selectPdf = lum(E);  // normalised below
+        distLum += lum(E);
     }
+    for (uint32_t i = 0; i < numDist; ++i)
+        params_.distant[i].selectPdf = 0.5f * params_.distant[i].selectPdf / distLum + 0.5f / float(numDist);
+    params_.numDistant = numDist;
+
+    // Local (rect / disk / sphere) lights, picked half by flux, half uniformly.
+    std::vector<GpuLocalLight> local;
+    double localFlux = 0.0;
+    for (const LocalLight& L : scene.localLights) {
+        if (L.power() <= 0.0f) continue;
+        GpuLocalLight g{};
+        g.type      = L.type == LocalLight::Rect     ? LOCAL_LIGHT_RECT
+                      : L.type == LocalLight::Disk   ? LOCAL_LIGHT_DISK
+                      : L.type == LocalLight::Sphere ? LOCAL_LIGHT_SPHERE
+                                                     : LOCAL_LIGHT_POINT;
+        g.center    = toF3(L.center);
+        g.axisU     = toF3(L.axisU);
+        g.axisV     = toF3(L.axisV);
+        g.normal    = toF3(L.normal);
+        g.halfU     = L.halfU;
+        g.halfV     = L.halfV;
+        g.radius    = L.radius;
+        g.area      = L.area;
+        g.radiance  = toF3(L.radiance);
+        g.spotAxis  = toF3(L.spotAxis);
+        g.spotCos   = -2.0f;  // no cone
+        g.spotSmooth = 0.0f;
+        if (L.spot) {
+            g.spotCos    = std::cos(glm::radians(std::clamp(L.coneAngleDeg, 0.0f, 180.0f)));
+            g.spotSmooth = (1.0f - g.spotCos) * L.coneSoftness;
+        }
+        g.selectPdf = L.power();
+        localFlux += L.power();
+        local.push_back(g);
+    }
+    for (GpuLocalLight& g : local) g.selectPdf = float(0.5 * g.selectPdf / localFlux + 0.5 / double(local.size()));
+    if (!local.empty()) localLights_.upload(local);
+    params_.localLights    = local.empty() ? nullptr : localLights_.as<GpuLocalLight>();
+    params_.numLocalLights = uint32_t(local.size());
 
     // Light-type selection probabilities.
     const float wEnv = e.enabled ? 1.0f : 0.0f;
-    const float wDist = d.enabled ? 1.0f : 0.0f;
+    const float wDist = numDist > 0 ? 1.0f : 0.0f;
     const float wTri = numTriLights_ > 0 ? 1.0f : 0.0f;
-    const float sum = wEnv + wDist + wTri;
+    const float wLocal = local.empty() ? 0.0f : 1.0f;
+    const float sum = wEnv + wDist + wTri + wLocal;
     params_.pSelectEnv     = sum > 0 ? wEnv / sum : 0.0f;
     params_.pSelectDistant = sum > 0 ? wDist / sum : 0.0f;
     params_.pSelectTri     = sum > 0 ? wTri / sum : 0.0f;
+    params_.pSelectLocal   = sum > 0 ? wLocal / sum : 0.0f;
 }
 
 // ---------------------------------------------------------------------------
@@ -676,6 +740,8 @@ float OptixRenderer::trace(const Camera& cam, const RenderSettings& s, int spp) 
     params_.accumNormal       = accumNormal_.as<float4>();
     params_.rayCounts         = rayCounts_.as<uint32_t>();
     params_.camPos            = toF3(cam.position);
+    params_.camForward        = toF3(glm::normalize(cam.forward()));
+    params_.camNear           = cam.nearPlane;
     params_.camU              = toF3(U);
     params_.camV              = toF3(V);
     params_.camW              = toF3(W);
