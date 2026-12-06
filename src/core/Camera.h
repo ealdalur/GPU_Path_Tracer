@@ -1,5 +1,5 @@
 #pragma once
-// Shared camera used by all three render modes (raster, progressive, live).
+// Shared camera used by both render modes (raster, progressive path tracing).
 // World space is Y-up, right-handed (the USD loader converts Z-up stages).
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -50,7 +50,7 @@ struct Camera {
     }
 };
 
-// Pose delta helpers used by the Live mode accumulation-reset test.
+// Pose delta helpers used by the path tracer's accumulation-reset test.
 inline float cameraPositionDelta(const Camera& a, const Camera& b) { return glm::length(a.position - b.position); }
 inline float cameraAngleDeltaDeg(const Camera& a, const Camera& b) {
     const float c = std::clamp(glm::dot(a.forward(), b.forward()), -1.0f, 1.0f);

@@ -21,7 +21,7 @@ struct HudStats {
     uint32_t    denoisedSpp     = 0;
     float       denoiseMs       = 0.0f;
     float       frameMs         = 0.0f;
-    float       batchMs         = 0.0f;
+    float       traceMs         = 0.0f;  // GPU time spent tracing this frame
     double      mraysPerSec     = 0.0;
     int         renderWidth     = 0;
     int         renderHeight    = 0;
@@ -44,7 +44,6 @@ struct HudStats {
 struct HudActions {
     bool       modeChanged     = false;
     RenderMode newMode         = RenderMode::Raster;
-    bool       denoiseNow      = false;
     bool       resetAccum      = false;  // trace-affecting setting changed
     bool       lightingChanged = false;  // env rotation / intensity
     bool       screenshot      = false;

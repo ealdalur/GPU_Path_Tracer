@@ -131,9 +131,9 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
     }
 
     // ---- Mode -----------------------------------------------------------------
-    const char* modes[] = {"OpenGL Raster", "Progressive Path Trace [T]", "Live Path Trace [L]"};
+    const char* modes[] = {"OpenGL Raster", "Progressive Path Trace"};
     int mode = int(s.mode);
-    if (ImGui::Combo("Render Mode", &mode, modes, 3)) {
+    if (ImGui::Combo("Render Mode  [T]", &mode, modes, 2)) {
         a.modeChanged = true;
         a.newMode = RenderMode(mode);
     }
@@ -145,7 +145,7 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
         if (st.denoisedShown) ImGui::TextDisabled("Showing AI-denoised result @ %u spp (%.1f ms)", st.denoisedSpp, st.denoiseMs);
         else ImGui::TextDisabled("Showing raw accumulation");
     } else {
-        ImGui::TextDisabled("Raster: %d draw calls   |   T = progressive, L = live", st.rasterDrawCalls);
+        ImGui::TextDisabled("Raster: %d draw calls   |   T = progressive path trace", st.rasterDrawCalls);
     }
 
     // ---- USD cameras ----------------------------------------------------------------
@@ -164,26 +164,18 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
     // ---- Path tracing -----------------------------------------------------------
     if (ImGui::CollapsingHeader("Path Tracing", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (sliderIntLog("Max Rays Per Pixel (max_spp)", &s.maxSpp, 16, 16384)) {}
-        if (sliderIntLog("Batch Size (batch_spp)", &s.batchSpp, 1, 256)) {}
-        ImGui::SliderInt("Live spp / frame", &s.liveSpp, 1, 4);
         if (ImGui::SliderInt("Max Bounce Depth", &s.maxBounces, 2, 16)) a.resetAccum = true;
         if (ImGui::SliderFloat("Firefly Clamp", &s.fireflyClamp, 0.0f, 100.0f, s.fireflyClamp <= 0.0f ? "off" : "%.1f",
                                ImGuiSliderFlags_Logarithmic))
             a.resetAccum = true;
-        ImGui::SliderFloat("Launch budget (ms)", &s.launchBudgetMs, 5.0f, 500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
-        ImGui::SetItemTooltip("Upper bound on a single optixLaunch (keeps the Windows TDR watchdog happy and\n"
-                              "lets navigation abort a batch immediately). Batches are split automatically.");
     }
 
     // ---- Denoiser -----------------------------------------------------------------
     if (ImGui::CollapsingHeader("AI Denoiser", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Checkbox("Enabled", &s.denoiserEnabled);
+        ImGui::Checkbox("Enabled  [N]", &s.denoiserEnabled);
+        ImGui::SetItemTooltip("On: denoise every frame and show the result. Off: show the raw accumulation.");
         ImGui::SameLine();
-        ImGui::Checkbox("Show Denoised (vs. Raw)", &s.showDenoised);
-        sliderIntLog("Denoise Interval (denoise_spp)", &s.denoiseInterval, 16, 1024);
-        if (ImGui::Button("Denoise Now")) a.denoiseNow = true;
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s%s", st.denoiserModel.c_str(),
+        ImGui::TextDisabled("%s%s, every frame", st.denoiserModel.c_str(),
                             st.denoiserTiled ? (" | tiled " + std::to_string(st.denoiserTile) + "px").c_str() : "");
     }
 
@@ -231,17 +223,20 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
         if (ImGui::SliderFloat("Raster ambient x", &s.rasterAmbient, 0.0f, 4.0f)) a.lightingChanged = true;
     }
 
-    // ---- Navigation / live ---------------------------------------------------------------
-    if (ImGui::CollapsingHeader("Navigation & Live Mode")) {
+    // ---- Navigation ----------------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Navigation")) {
         ImGui::SliderFloat("Fly speed (units/s)", &s.moveSpeed, 0.01f, 100.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Speed multiplier", &s.speedMultiplier, 0.05f, 50.0f, "%.2fx", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Mouse sensitivity", &s.mouseSensitivity, 0.0005f, 0.01f, "%.4f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Arrow-key look (deg/s)", &s.keyLookSpeedDeg, 10.0f, 360.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Live pos epsilon", &s.livePosEpsilon, 0.0f, 0.1f, "%.4f", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Live rot epsilon (deg)", &s.liveRotEpsilon, 0.0f, 2.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Restart pos epsilon", &s.resetPosEpsilon, 0.0f, 0.1f, "%.4f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("Camera movement (scene units) that restarts the path tracer's accumulation.");
+        ImGui::SliderFloat("Restart rot epsilon (deg)", &s.resetRotEpsilon, 0.0f, 2.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("Camera rotation (degrees) that restarts the path tracer's accumulation.");
         ImGui::TextDisabled("RMB hold / Tab / Shift+~ : capture mouse   WASD QE : fly\n"
                             "Arrow keys : pan / tilt   Scroll : speed   Shift : x4 boost\n"
-                            "T / L / R : modes   + / - : exposure   F12 : screenshot   Esc : quit");
+                            "T : raster / path trace   N : denoiser   + / - : exposure\n"
+                            "F12 : screenshot   Esc : quit");
     }
 
     // ---- Telemetry ---------------------------------------------------------------------------
@@ -257,8 +252,8 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
         ImGui::PopStyleColor();
         ImGui::TextDisabled("BLAS %s  TLAS %s  Tex %s  FB %s  Denoiser %s", mb(st.blasBytes).c_str(), mb(st.tlasBytes).c_str(),
                             mb(st.textureBytes).c_str(), mb(st.frameBytes).c_str(), mb(st.denoiserBytes).c_str());
-        ImGui::Text("%dx%d   %.2f ms/frame (%.0f fps)   batch %.1f ms   %.0f Mrays/s", st.renderWidth, st.renderHeight,
-                    st.frameMs, st.frameMs > 0 ? 1000.0f / st.frameMs : 0.0f, st.batchMs, st.mraysPerSec);
+        ImGui::Text("%dx%d   %.2f ms/frame (%.0f fps)   trace %.1f ms   %.0f Mrays/s", st.renderWidth, st.renderHeight,
+                    st.frameMs, st.frameMs > 0 ? 1000.0f / st.frameMs : 0.0f, st.traceMs, st.mraysPerSec);
         ImGui::TextDisabled("%zu BLAS, %zu instances, %.2fM unique / %.2fM instanced tris, %zu emissive",
                             st.uniqueMeshes, st.instances, st.uniqueTris / 1e6, st.instancedTris / 1e6, st.emissiveTris);
 
@@ -287,7 +282,7 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
             ImPlot::SetAxes(ImAxis_X1, ImAxis_Y1);
             ImPlot::PlotLine("Mrays/s", t_.data(), mrays_.data(), count_, spec);
             ImPlot::SetAxes(ImAxis_X1, ImAxis_Y2);
-            ImPlot::PlotLine("Frame/Batch ms", t_.data(), ms_.data(), count_, spec);
+            ImPlot::PlotLine("Frame ms", t_.data(), ms_.data(), count_, spec);
             ImPlot::EndPlot();
         }
     }

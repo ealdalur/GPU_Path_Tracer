@@ -1,12 +1,10 @@
 // ============================================================================
 //  GPU Path Tracer - application entry point
 //
-//   Mode 1  OpenGL 4.6 rasterizer (default)        - fly-through navigation
-//   Mode 2  Progressive OptiX path tracer   [T]    - frozen camera, batched spp,
-//                                                    periodic AI denoising,
-//                                                    auto-abort on navigation
-//   Mode 3  Live OptiX path tracer          [L]    - 1-4 spp/frame + per-frame
-//                                                    denoise, accumulates when idle
+//   OpenGL 4.6 rasterizer (default)     - fly-through navigation
+//   Progressive OptiX path tracer        - N spp per frame + per-frame AI denoise,
+//                                          accumulates while the camera holds still
+//   [T] toggles between the two.
 // ============================================================================
 
 // ---- Hybrid-graphics override: force the NVIDIA dGPU for the GL context -----
@@ -63,7 +61,6 @@ struct CliOptions {
     int         height = 900;
     RenderMode  mode   = RenderMode::Raster;
     int         maxSpp = -1;
-    int         batchSpp = -1;
     int         bounces = -1;
     float       exposure = 1e9f;
     bool        noAutoExposure = false;
@@ -87,13 +84,12 @@ void printUsage() {
         "  --env <file.exr>       override / provide the dome light HDR\n"
         "  --env-rotation <deg>   extra yaw for the dome light\n"
         "  --size <W>x<H>         initial window size (default 1600x900)\n"
-        "  --mode raster|pt|live  start mode (default raster)\n"
+        "  --mode raster|pt       start mode: OpenGL raster (default) or progressive path trace\n"
         "  --spp <n>              max samples per pixel (default 1024)\n"
-        "  --batch <n>            batch spp (default 64)\n"
         "  --bounces <n>          max bounce depth (default 8)\n"
         "  --exposure <ev>        fixed exposure in EV stops (turns auto exposure off)\n"
         "  --no-auto-exposure     start with auto exposure off (exposure +3, or the camera's ev_exposure)\n"
-        "  --screenshot <file>    save a PNG when converged (pt/live) or after a few frames (raster)\n"
+        "  --screenshot <file>    save a PNG when converged (pt) or after a few frames (raster)\n"
         "  --exit                 quit after --screenshot\n"
         "  --usd-camera <name|n>  start from this USD camera (prim name, or index from the load summary)\n"
         "                         (its userProperties:ev_exposure applies when auto exposure is off)\n"
@@ -126,9 +122,10 @@ bool parseCli(int argc, char** argv, CliOptions& o) {
             if (std::sscanf(v, "%dx%d", &o.width, &o.height) != 2) { std::fprintf(stderr, "bad --size\n"); return false; }
         } else if (a == "--mode") {
             const std::string m = next("--mode");
-            o.mode = m == "pt" || m == "progressive" ? RenderMode::Progressive : (m == "live" ? RenderMode::Live : RenderMode::Raster);
+            if (m == "pt" || m == "progressive") o.mode = RenderMode::Progressive;
+            else if (m == "raster") o.mode = RenderMode::Raster;
+            else { std::fprintf(stderr, "bad --mode '%s' (raster or pt)\n", m.c_str()); return false; }
         } else if (a == "--spp") o.maxSpp = std::atoi(next("--spp"));
-        else if (a == "--batch") o.batchSpp = std::atoi(next("--batch"));
         else if (a == "--bounces") o.bounces = std::atoi(next("--bounces"));
         else if (a == "--exposure") o.exposure = float(std::atof(next("--exposure")));
         else if (a == "--screenshot") o.screenshotPath = next("--screenshot");
@@ -223,7 +220,6 @@ std::string modeName(RenderMode m) {
     switch (m) {
         case RenderMode::Raster:      return "OpenGL Raster";
         case RenderMode::Progressive: return "Progressive Path Trace";
-        case RenderMode::Live:        return "Live Path Trace";
     }
     return "?";
 }
@@ -264,7 +260,7 @@ void initCamera(Camera& cam, const Scene& scene, RenderSettings& s) {
     s.moveSpeed = std::clamp(walk, r * 0.005f, r * 0.5f);
     std::printf("Fly speed: %.3g units/s (%.2f m/s)%s\n", s.moveSpeed, s.moveSpeed * metersPerUnit,
                 s.moveSpeed != walk ? " - adjusted to the scene size" : "");
-    s.livePosEpsilon = r * 1e-5f;
+    s.resetPosEpsilon = r * 1e-5f;
     if (scene.camera.valid) {
         applyUsdCamera(cam, scene.camera, scene);
     } else {
@@ -414,7 +410,6 @@ int main(int argc, char** argv) {
         }
 
         if (cli.maxSpp > 0) settings.maxSpp = std::clamp(cli.maxSpp, 1, 1 << 20);
-        if (cli.batchSpp > 0) settings.batchSpp = std::clamp(cli.batchSpp, 1, 256);
         if (cli.bounces > 0) settings.maxBounces = std::clamp(cli.bounces, 1, 32);
         if (cli.exposure < 1e8f) {
             settings.exposureEV   = cli.exposure;
@@ -422,7 +417,7 @@ int main(int argc, char** argv) {
         }
         if (cli.noAutoExposure) settings.autoExposure = false;
         settings.envRotationDeg = cli.envRotation;
-        if (cli.noDenoise) settings.denoiserEnabled = settings.showDenoised = false;
+        if (cli.noDenoise) settings.denoiserEnabled = false;
         if (cli.toneMapper >= 0) settings.toneMapper = ToneMapper(cli.toneMapper);
 
         optix.updateLighting(scene, settings);
@@ -475,17 +470,14 @@ int main(int argc, char** argv) {
         // ---- State machine ---------------------------------------------------------------------
         RenderMode mode = RenderMode::Raster;
         Camera     accumCamera = camera;   // camera the current accumulation belongs to
-        int        batchProgress = 0;      // samples traced in the current batch
-        double     msPerSpp = -1.0;        // adaptive launch sizing
-        uint32_t   lastDenoiseBucket = 0;
         bool       needPresent = false;    // tone-map again (exposure / denoise toggle)
         bool       converged = false;
         bool       hasDisplayImage = false;
-        float      lastBatchMs = 0.0f;
+        float      lastTraceMs = 0.0f;     // GPU time of the last frame's launches
         double     mraysEma = 0.0;
         float      presentedExposure = settings.exposureEV;
         ToneMapper presentedTm = settings.toneMapper;
-        bool       presentedDenoised = settings.showDenoised;
+        bool       presentedDenoised = settings.denoiserEnabled;
 
         // Auto exposure (core/AutoExposure.h): meterKey is the metered log2 luminance of the
         // image on screen; each frame the exposure eases towards the matching target.  The
@@ -494,6 +486,7 @@ int main(int argc, char** argv) {
         float              meterKey = NAN;
         bool               meterFirst = true;
         const bool         instantExposure = !cli.screenshotPath.empty();
+        const bool         scriptedRender  = !cli.screenshotPath.empty() && cli.exitAfterScreenshot;
         std::vector<float> meterCells;
         uint64_t           meteredVersion  = ~uint64_t(0);
         bool               meteredDenoised = false;
@@ -516,8 +509,6 @@ int main(int argc, char** argv) {
             if (m != RenderMode::Raster) {
                 optix.resetAccumulation();
                 accumCamera = camera;
-                batchProgress = 0;
-                lastDenoiseBucket = 0;
                 converged = false;
                 hasDisplayImage = false;
             }
@@ -534,20 +525,20 @@ int main(int argc, char** argv) {
 
         auto presentToPbo = [&]() {
             // Meter only when the image itself changed (not on exposure-only re-presents).
-            if (optix.imageVersion() != meteredVersion || settings.showDenoised != meteredDenoised) {
+            if (optix.imageVersion() != meteredVersion || settings.denoiserEnabled != meteredDenoised) {
                 int gw = 0, gh = 0;
-                optix.meter(settings.showDenoised, meterCells, gw, gh);
+                optix.meter(settings.denoiserEnabled, meterCells, gw, gh);
                 takeMeter(gw, gh);
                 meteredVersion  = optix.imageVersion();
-                meteredDenoised = settings.showDenoised;
+                meteredDenoised = settings.denoiserEnabled;
             }
             uchar4* dst = raster.mapPbo(optix.stream());
-            optix.present(dst, settings, settings.showDenoised);
+            optix.present(dst, settings, settings.denoiserEnabled);
             raster.unmapPbo(optix.stream());
             hasDisplayImage = true;
             presentedExposure = settings.exposureEV;
             presentedTm = settings.toneMapper;
-            presentedDenoised = settings.showDenoised;
+            presentedDenoised = settings.denoiserEnabled;
         };
 
         const auto tStart = std::chrono::steady_clock::now();
@@ -594,9 +585,8 @@ int main(int argc, char** argv) {
                             break;
                         }
                         if (e.key.repeat) break;
-                        if (k == SDLK_T) enterMode(RenderMode::Progressive);
-                        else if (k == SDLK_L) enterMode(mode == RenderMode::Live ? RenderMode::Raster : RenderMode::Live);
-                        else if (k == SDLK_R) enterMode(RenderMode::Raster);
+                        if (k == SDLK_T) enterMode(mode == RenderMode::Raster ? RenderMode::Progressive : RenderMode::Raster);
+                        else if (k == SDLK_N) settings.denoiserEnabled = !settings.denoiserEnabled;  // off: raw image
                         else if (k == SDLK_F1 || k == SDLK_H) hud.visible = !hud.visible;
                         else if (k == SDLK_TAB) setCapture(!mouseCaptured, false);
                         else if (e.key.scancode == SDL_SCANCODE_GRAVE && (e.key.mod & SDL_KMOD_SHIFT)) setCapture(!mouseCaptured, false);
@@ -659,9 +649,6 @@ int main(int argc, char** argv) {
                     if (camera.nearPlane > navNear) camera.nearPlane = navNear;
                 }
             }
-            // Mode 2 auto-interrupt: any navigation drops back to the rasterizer immediately.
-            if (mode == RenderMode::Progressive && (moved || mouseMoved)) enterMode(RenderMode::Raster);
-
             if (resized) {
                 SDL_GetWindowSizeInPixels(window, &fbW, &fbH);
                 if (fbW > 0 && fbH > 0) {
@@ -682,20 +669,6 @@ int main(int argc, char** argv) {
             float    gpuMsThisFrame = 0.0f;
             const bool minimized = fbW <= 0 || fbH <= 0;
 
-            auto traceChunk = [&](int wanted) {
-                int k = wanted;
-                if (msPerSpp > 0.0) k = std::clamp(int(settings.launchBudgetMs / msPerSpp), 1, wanted);
-                else k = 1;  // first launch measures the cost of one sample
-                const float ms = optix.trace(camera, settings, k);
-                const double per = ms / double(k);
-                msPerSpp = msPerSpp < 0.0 ? per : 0.7 * msPerSpp + 0.3 * per;
-                raysThisFrame += optix.lastLaunchRays();
-                gpuMsThisFrame += ms;
-                raysThisConvergence += optix.lastLaunchRays();
-                gpuMsThisConvergence += ms;
-                return k;
-            };
-            auto denoiseBucket = [&]() { return optix.sampleCount() / uint32_t(std::max(settings.denoiseInterval, 1)); };
 
             // Auto exposure: the raster meter arrives a frame late (asynchronous read-back);
             // the path tracer's is taken in presentToPbo.
@@ -711,64 +684,52 @@ int main(int argc, char** argv) {
                 if (mode == RenderMode::Raster) {
                     raster.renderScene(scene, camera, settings, fbW, fbH, /*meter=*/true);
                 } else {
-                    if (mode == RenderMode::Live) {
-                        if (cameraPositionDelta(camera, accumCamera) > settings.livePosEpsilon ||
-                            cameraAngleDeltaDeg(camera, accumCamera) > settings.liveRotEpsilon) {
-                            optix.resetAccumulation();
-                            accumCamera = camera;
-                            converged = false;
-                            lastDenoiseBucket = 0;
+                    // Progressive path tracing: accumulate while the camera holds still,
+                    // restart when it moves past the thresholds.
+                    if (cameraPositionDelta(camera, accumCamera) > settings.resetPosEpsilon ||
+                        cameraAngleDeltaDeg(camera, accumCamera) > settings.resetRotEpsilon) {
+                        optix.resetAccumulation();
+                        accumCamera = camera;
+                        converged = false;
+                    }
+                    bool traced = false;
+                    if (optix.sampleCount() < uint32_t(settings.maxSpp)) {
+                        if (optix.sampleCount() == 0) {
+                            convergeStart = tSec;
+                            raysThisConvergence = 0;
+                            gpuMsThisConvergence = 0.0;
                         }
-                        if (optix.sampleCount() < uint32_t(settings.maxSpp)) {
-                            if (optix.sampleCount() == 0) {
-                                convergeStart = tSec;
-                                raysThisConvergence = 0;
-                                gpuMsThisConvergence = 0.0;
-                            }
-                            const int want = std::min(settings.liveSpp, settings.maxSpp - int(optix.sampleCount()));
-                            traceChunk(want);
-                            lastBatchMs = gpuMsThisFrame;
-                            optix.resolve(accumCamera);
-                            if (settings.denoiserEnabled) optix.denoise();
-                            needPresent = true;
-                            converged = optix.sampleCount() >= uint32_t(settings.maxSpp);
-                        }
-                    } else {  // Progressive
-                        if (optix.sampleCount() < uint32_t(settings.maxSpp)) {
-                            if (optix.sampleCount() == 0) {
-                                convergeStart = tSec;
-                                raysThisConvergence = 0;
-                                gpuMsThisConvergence = 0.0;
-                            }
-                            const int remainingTotal = settings.maxSpp - int(optix.sampleCount());
-                            const int remainingBatch = std::min(std::max(settings.batchSpp - batchProgress, 1), remainingTotal);
-                            batchProgress += traceChunk(remainingBatch);
-                            lastBatchMs += gpuMsThisFrame;
-                            const bool done = optix.sampleCount() >= uint32_t(settings.maxSpp);
-                            if (batchProgress >= settings.batchSpp || done || !hasDisplayImage) {
-                                optix.resolve(accumCamera);
-                                const uint32_t bucket = denoiseBucket();
-                                if (settings.denoiserEnabled && (bucket > lastDenoiseBucket || done)) {
-                                    optix.denoise();
-                                    lastDenoiseBucket = bucket;
-                                }
-                                needPresent = true;
-                                if (batchProgress >= settings.batchSpp || done) {
-                                    batchProgress = 0;
-                                    lastBatchMs = 0.0f;
-                                }
-                            }
-                            if (done && !converged) {
-                                converged = true;
-                                const double sec = tSec - convergeStart;
-                                std::printf("Converged: %u spp in %.2f s  (GPU %.1f ms, %.0f Mrays/s avg)\n",
-                                            optix.sampleCount(), sec, gpuMsThisConvergence,
-                                            gpuMsThisConvergence > 0 ? double(raysThisConvergence) / (gpuMsThisConvergence * 1e3) : 0.0);
-                            }
-                        }
+                        // One sample per frame (one launch), then resolve + denoise.
+                        const float ms = optix.trace(camera, settings, 1);
+                        raysThisFrame = optix.lastLaunchRays();
+                        gpuMsThisFrame = ms;
+                        raysThisConvergence += raysThisFrame;
+                        gpuMsThisConvergence += ms;
+                        lastTraceMs = ms;
+                        traced = true;
+                        optix.resolve(accumCamera);
+                        needPresent = true;
+                    }
+                    const bool done = optix.sampleCount() >= uint32_t(settings.maxSpp);
+                    // Denoise every frame, and whenever the denoised image is stale (e.g. the
+                    // denoiser was switched on after convergence).  Scripted renders
+                    // (--screenshot --exit) only denoise the final image.
+                    const bool denoiseStale = !optix.hasDenoised() || optix.denoisedSpp() != optix.sampleCount();
+                    if (settings.denoiserEnabled && optix.sampleCount() > 0 && (traced || denoiseStale) &&
+                        (!scriptedRender || done)) {
+                        if (!traced) optix.resolve(accumCamera);
+                        optix.denoise();
+                        needPresent = true;
+                    }
+                    if (done && !converged && optix.sampleCount() > 0) {
+                        converged = true;
+                        const double sec = tSec - convergeStart;
+                        std::printf("Converged: %u spp in %.2f s  (GPU %.1f ms, %.0f Mrays/s avg)\n",
+                                    optix.sampleCount(), sec, gpuMsThisConvergence,
+                                    gpuMsThisConvergence > 0 ? double(raysThisConvergence) / (gpuMsThisConvergence * 1e3) : 0.0);
                     }
                     if (settings.exposureEV != presentedExposure || settings.toneMapper != presentedTm ||
-                        settings.showDenoised != presentedDenoised)
+                        settings.denoiserEnabled != presentedDenoised)
                         needPresent = true;
                     if (needPresent && optix.sampleCount() > 0) {
                         presentToPbo();
@@ -813,7 +774,7 @@ int main(int argc, char** argv) {
                 mraysEma = 0.0;
             }
             hud.pushSample(tSec, gpuMsThisFrame > 0.0f ? double(raysThisFrame) / (double(gpuMsThisFrame) * 1e3) : 0.0,
-                           mode == RenderMode::Raster ? frameMs : std::max<double>(gpuMsThisFrame, frameMs));
+                           frameMs);
 
             // ---- HUD ------------------------------------------------------------------------------
             if (!minimized) {
@@ -822,11 +783,11 @@ int main(int argc, char** argv) {
                 st.mode          = mode;
                 st.spp           = optix.sampleCount();
                 st.converged     = converged;
-                st.denoisedShown = settings.showDenoised && optix.hasDenoised();
+                st.denoisedShown = settings.denoiserEnabled && optix.hasDenoised();
                 st.denoisedSpp   = optix.denoisedSpp();
                 st.denoiseMs     = optix.lastDenoiseMs();
                 st.frameMs       = float(frameMs);
-                st.batchMs       = mode == RenderMode::Live ? lastBatchMs : float(msPerSpp > 0 ? msPerSpp * settings.batchSpp : 0.0);
+                st.traceMs       = lastTraceMs;
                 st.mraysPerSec   = mraysEma;
                 st.renderWidth   = fbW;
                 st.renderHeight  = fbH;
@@ -859,12 +820,6 @@ int main(int argc, char** argv) {
                     raster.updateLighting(scene, settings);
                 }
                 if (act.resetAccum && mode != RenderMode::Raster) enterMode(mode);
-                if (act.denoiseNow && optix.sampleCount() > 0) {
-                    optix.resolve(accumCamera);
-                    optix.denoise();
-                    settings.showDenoised = true;
-                    needPresent = true;
-                }
                 if (act.cameraSelected >= 0 && size_t(act.cameraSelected) < scene.cameras.size()) {
                     usdCamera = act.cameraSelected;
                     selectUsdCamera(usdCamera, true);

@@ -2,11 +2,12 @@
 
 An interactive OpenUSD viewer for NVIDIA Blackwell GPUs. It combines a fast **OpenGL 4.6 rasterizer** for walkthroughs with a **progressive OptiX path tracer** and the **OptiX AI denoiser**. Both renderers share one camera and a zero-copy CUDA↔OpenGL pixel buffer.
 
-| Mode | Key | What it does |
-|---|---|---|
-| 1 – OpenGL Raster *(default)* | `R` | PBR-lite shading, hemisphere ambient, one sun with 5×5 PCF shadow map, and the dome's HDR sky (plus the sun disc) as the background. Runs at monitor refresh. |
-| 2 – Progressive Path Trace | `T` | Freezes the camera and accumulates `batch_spp` samples per batch up to `max_spp`. Denoises every `denoise_spp` samples and again at the end. **Any WASD/QE key or captured mouse motion returns to Mode 1 immediately.** |
-| 3 – Live Path Trace | `L` | 1–4 spp per frame, denoised every frame. Accumulation resets when the camera moves more than the thresholds and continues while you hold still. |
+`T` toggles between the two modes:
+
+| Mode | What it does |
+|---|---|
+| OpenGL Raster *(default)* | PBR-lite shading, hemisphere ambient, one sun with 5×5 PCF shadow map, and the dome's HDR sky (plus the sun disc) as the background. Runs at monitor refresh. |
+| Progressive Path Trace | Traces one sample per pixel per frame up to `max_spp`, and denoises every frame. You can keep navigating: accumulation restarts when the camera moves more than the thresholds, and continues while you hold still. |
 
 Tested on an **RTX PRO 2000 Blackwell Laptop GPU (8 GB, sm_120)**, Windows 11, CUDA 13.3, driver 595.79. The bundled test house reaches about **460 Mrays/s**; 1024 spp at 1280×720 takes about 20 s.
 
@@ -95,11 +96,11 @@ GPU_Path_Tracer.exe path\to\house_scene.usdc
 | `--env <file.exr>` | Override or provide the dome-light HDR |
 | `--env-rotation <deg>` | Extra yaw for the dome |
 | `--size <W>x<H>` | Window size (default 1600×900) |
-| `--mode raster\|pt\|live` | Start mode |
-| `--spp <n>` / `--batch <n>` / `--bounces <n>` | `max_spp` / `batch_spp` / max bounce depth |
+| `--mode raster\|pt` | Start mode: OpenGL raster (default) or progressive path trace |
+| `--spp <n>` / `--bounces <n>` | `max_spp` / max bounce depth |
 | `--exposure <ev>` | Fixed exposure in EV; turns auto exposure off |
 | `--no-auto-exposure` | Start with auto exposure off (exposure +3, or the USD camera's `ev_exposure`) |
-| `--screenshot <file.png>` `--exit` | Save a PNG when converged (pt/live) or after 5 frames (raster), then quit (batch rendering) |
+| `--screenshot <file.png>` `--exit` | Save a PNG when converged (pt) or after 5 frames (raster), then quit (batch rendering) |
 | `--texture-budget-mb <n>` | Path-tracer texture VRAM budget (default: 45% of the GPU's VRAM, see §6) |
 | `--max-texture-size <n>` | Force the max texture resolution in px instead of choosing it from the budget |
 | `--transmission auto\|thin\|solid` | How transmissive pieces render: decided per piece by shape (default), always thin, always solid (see §5) |
@@ -126,13 +127,14 @@ Set `GPT_USD_DEBUG=1` to print the prim tree, light parameters and so on while l
 | `W`/`S`, `A`/`D`, `Q`/`E` | Forward/back along the view, strafe, world down/up |
 | Arrow keys | Pan (left / right) and tilt (up / down) without a mouse, 90°/s (×2 with `Shift`; rate in the HUD) |
 | Mouse wheel / `Shift` | Fly-speed multiplier / ×4 boost |
-| `T`, `L`, `R` | Progressive, Live (toggle), Raster |
+| `T` | Toggle OpenGL raster / progressive path trace |
+| `N` | Toggle the AI denoiser (off shows the raw accumulation) |
 | `F1` / `H` | Toggle the HUD |
 | `+` / `-` (main row or keypad) | Exposure ±0.25 EV per press (exposure compensation when auto exposure is on), repeats while held (tone mapping only, no re-trace) |
 | `F12` | Screenshot (`screenshot_<time>.png`) |
 | `Esc` | Quit |
 
-The HUD exposes `max_spp` (16–16384), `batch_spp` (1–256), `denoise_spp` (16–1024) with **Denoise Now** and **Show Denoised vs. Raw**, auto exposure (on by default) with exposure compensation (±5 EV) and adaptation time, or a manual exposure (−10…+10 EV); either way it is applied in the tone-map kernel without re-tracing, AgX (default) / ACES / linear tone mapping, max bounces (2–16), firefly clamp, the Live-mode position and rotation thresholds, dome intensity and rotation, and a launch-time budget. Telemetry shows a VRAM bar plus an ImPlot graph of Mrays/s and frame/batch time.
+The HUD exposes `max_spp` (16–16384), the denoiser on/off (`N`; off shows the raw accumulation), auto exposure (on by default) with exposure compensation (±5 EV) and adaptation time, or a manual exposure (−10…+10 EV); either way it is applied in the tone-map kernel without re-tracing, AgX (default) / ACES / linear tone mapping, max bounces (2–16), firefly clamp, the camera position and rotation thresholds that restart the accumulation, dome intensity and rotation. Telemetry shows a VRAM bar plus an ImPlot graph of Mrays/s and frame time.
 
 ### A test scene
 
@@ -285,7 +287,7 @@ Override with `--texture-budget-mb` or `--max-texture-size`. The dome-light HDR 
 
 **Denoiser.** The OptiX denoiser runs with albedo and normal guides averaged over all jittered samples (taken from the first surface that is neither clear glass nor a mirror-like metal: through those the guides use the surface seen in / through them, tinted by their colour, so reflections and refractions keep their edges). On OptiX 9 the deprecated `OPTIX_DENOISER_MODEL_KIND_HDR` maps to `AOV`, which takes world-space normals. On OptiX 8.1 HDR is used with camera-space normals. If state plus scratch would not fit into free VRAM minus 512 MB, `optixUtilDenoiserInvokeTiled` runs automatically, with whole-image intensity and average colour.
 
-**TDR safety and responsiveness.** A batch is split into adaptively sized `optixLaunch`es, each at most `launchBudgetMs` long (default 40 ms). Input is polled between launches, so navigation aborts a batch within one launch.
+**One sample per frame.** Each frame is a single 1 spp `optixLaunch`, then resolve, denoise and present, so the camera always responds within one sample's time and no launch gets near the Windows TDR watchdog's 2 s limit. Scripted renders (`--screenshot --exit`) denoise only the final image.
 
 **Driver older than the toolkit.** If the driver rejects the newer OptiX-IR (for example toolkit 13.3 with a CUDA 13.2 driver), the renderer falls back to the embedded PTX. It lowers the PTX `.version` header to what the driver supports and prints a warning. Updating the driver removes the fallback.
 
