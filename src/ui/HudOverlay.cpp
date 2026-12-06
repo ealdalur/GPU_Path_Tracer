@@ -190,7 +190,7 @@ HudActions HudOverlay::draw(RenderSettings& s, const HudStats& st) {
             ImGui::TextDisabled("%+.2f EV", s.exposureEV);
             ImGui::SliderFloat("Exposure Comp. (EV)", &s.exposureCompEV, -5.0f, 5.0f, "%+.2f");
             ImGui::SetItemTooltip("Brighter (+) or darker (-) than mid-grey. Keys + / - adjust it too.");
-            ImGui::SliderFloat("Adaptation (s)", &s.exposureAdaptSec, 0.05f, 5.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("Adaptation (s)", &s.exposureAdaptSec, 0.05f, 1.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
             ImGui::SetItemTooltip("Time constant towards a brighter view; adapting to a darker view takes twice as long.");
         } else {
             ImGui::SliderFloat("Exposure (EV)", &s.exposureEV, -10.0f, 10.0f, "%+.2f");

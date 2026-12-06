@@ -29,7 +29,7 @@ struct RenderSettings {
     ToneMapper toneMapper = ToneMapper::AgX;
     bool       autoExposure     = true;   // meter the view and adapt exposureEV
     float      exposureCompEV   = 0.0f;   // auto mode: offset from mid-grey, -5 .. +5
-    float      exposureAdaptSec = 0.7f;   // auto mode: adaptation time constant (x2 towards dark)
+    float      exposureAdaptSec = 0.25f;  // auto mode: adaptation time constant, 0.05 .. 1 s (x2 towards dark)
 
     // --- Environment --------------------------------------------------------
     float envIntensityScale = 1.0f;
