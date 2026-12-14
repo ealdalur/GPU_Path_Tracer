@@ -836,9 +836,10 @@ void GlRasterizer::renderScene(const Scene& scene, const Camera& cam, const Rend
     }
 }
 
-bool GlRasterizer::fetchMeter(std::vector<float>& cells, int& gw, int& gh) {
+bool GlRasterizer::fetchMeter(std::vector<float>& cells, int& gw, int& gh, bool wait) {
     if (!meterFence_) return false;
-    const GLenum r = glClientWaitSync(meterFence_, 0, 0);
+    const GLenum r = wait ? glClientWaitSync(meterFence_, GL_SYNC_FLUSH_COMMANDS_BIT, GLuint64(1000000000))
+                          : glClientWaitSync(meterFence_, 0, 0);
     if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) return false;
     glDeleteSync(meterFence_);
     meterFence_ = nullptr;

@@ -482,9 +482,12 @@ int main(int argc, char** argv) {
         // Auto exposure (core/AutoExposure.h): meterKey is the metered log2 luminance of the
         // image on screen; each frame the exposure eases towards the matching target.  The
         // first reading applies at once (no fade-in at startup), as does every reading in
-        // scripted runs (--screenshot) so the saved image is deterministic.
+        // scripted runs (--screenshot) so the saved image is deterministic.  So does the first
+        // reading after a mode switch (snapExposure): the preview's flat ambient and the path
+        // tracer's real lighting can be stops apart, and a fade between them is just a flash.
         float              meterKey = NAN;
         bool               meterFirst = true;
+        bool               snapExposure = false;
         const bool         instantExposure = !cli.screenshotPath.empty();
         const bool         scriptedRender  = !cli.screenshotPath.empty() && cli.exitAfterScreenshot;
         std::vector<float> meterCells;
@@ -494,9 +497,10 @@ int main(int argc, char** argv) {
             const float key = meterCells.empty() ? NAN : meterLog2Luminance(meterCells.data(), gw, gh);
             if (!std::isfinite(key)) return;
             meterKey = key;
-            if (settings.autoExposure && (meterFirst || instantExposure))
+            if (settings.autoExposure && (meterFirst || instantExposure || snapExposure))
                 settings.exposureEV = autoExposureTarget(key, settings.exposureCompEV);
-            meterFirst = false;
+            meterFirst   = false;
+            snapExposure = false;
         };
 
         bool   mouseCaptured = false, captureByRmb = false;
@@ -506,6 +510,7 @@ int main(int argc, char** argv) {
         bool   running = true;
 
         auto enterMode = [&](RenderMode m) {
+            if (m != mode) snapExposure = true;
             if (m != RenderMode::Raster) {
                 optix.resetAccumulation();
                 accumCamera = camera;
@@ -674,7 +679,8 @@ int main(int argc, char** argv) {
             // the path tracer's is taken in presentToPbo.
             {
                 int gw = 0, gh = 0;
-                if (raster.fetchMeter(meterCells, gw, gh) && mode == RenderMode::Raster) takeMeter(gw, gh);
+                // (A reading pending from before a switch to the preview shows an old view: dropped.)
+                if (raster.fetchMeter(meterCells, gw, gh) && mode == RenderMode::Raster && !snapExposure) takeMeter(gw, gh);
             }
             if (settings.autoExposure && std::isfinite(meterKey))
                 settings.exposureEV = adaptExposure(settings.exposureEV, autoExposureTarget(meterKey, settings.exposureCompEV),
@@ -682,6 +688,16 @@ int main(int argc, char** argv) {
 
             if (!minimized) {
                 if (mode == RenderMode::Raster) {
+                    // Just switched from the path tracer: the preview bakes the exposure into its
+                    // shading and its meter arrives a frame late, so meter a throw-away frame
+                    // synchronously (one extra frame, once) and show the first one already exposed.
+                    if (snapExposure && settings.autoExposure) {
+                        int gw = 0, gh = 0;
+                        raster.fetchMeter(meterCells, gw, gh, /*wait=*/true);  // drop a stale reading
+                        raster.renderScene(scene, camera, settings, fbW, fbH, /*meter=*/true);
+                        if (raster.fetchMeter(meterCells, gw, gh, /*wait=*/true)) takeMeter(gw, gh);
+                    }
+                    snapExposure = false;
                     raster.renderScene(scene, camera, settings, fbW, fbH, /*meter=*/true);
                 } else {
                     // Progressive path tracing: accumulate while the camera holds still,

@@ -40,8 +40,9 @@ public:
     void renderScene(const Scene& scene, const Camera& cam, const RenderSettings& s, int vpWidth, int vpHeight,
                      bool meter = false);
     // Latest auto-exposure grid (mean linear luminance per cell) once the GPU has finished
-    // it, usually one frame after renderScene.  Returns false if none is ready.
-    bool fetchMeter(std::vector<float>& cells, int& gw, int& gh);
+    // it, usually one frame after renderScene.  Returns false if none is ready.  With wait,
+    // blocks until the pending read-back (if any) is done instead.
+    bool fetchMeter(std::vector<float>& cells, int& gw, int& gh, bool wait = false);
 
     // ---- Interop display (path tracer output) ----------------------------------
     void    resizeDisplay(int width, int height);  // PBO + texture at render resolution
